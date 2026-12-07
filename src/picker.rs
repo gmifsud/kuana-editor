@@ -457,10 +457,7 @@ impl Picker {
         let mut buf = Vec::new();
         let mut indices = Vec::new();
         let score = p.indices(Utf32Str::new(name, &mut buf), &mut self.matcher, &mut indices)?;
-        let hl = indices
-            .into_iter()
-            .filter_map(|c| name.char_indices().nth(c as usize).map(|(b, ch)| b..b + ch.len_utf8()))
-            .collect();
+        let hl = highlight_ranges(name, indices);
         Some((score, Item::Action { ix, hl }))
     }
 
@@ -473,10 +470,7 @@ impl Picker {
         let mut buf = Vec::new();
         let mut indices = Vec::new();
         let score = p.indices(Utf32Str::new(name, &mut buf), &mut self.matcher, &mut indices)?;
-        let hl = indices
-            .into_iter()
-            .filter_map(|c| name.char_indices().nth(c as usize).map(|(b, ch)| b..b + ch.len_utf8()))
-            .collect();
+        let hl = highlight_ranges(name, indices);
         Some((score, Item::Symbol { ix, hl, nested: false }))
     }
 
@@ -587,10 +581,7 @@ impl Picker {
                             }
                             continue;
                         };
-                        let hl = indices
-                            .into_iter()
-                            .filter_map(|c| target.name.char_indices().nth(c as usize).map(|(b, ch)| b..b + ch.len_utf8()))
-                            .collect();
+                        let hl = highlight_ranges(&target.name, indices);
                         scored.push((score, Item::Run { ix, hl }));
                     }
                     None => scored.push((0, Item::Run { ix, hl: Vec::new() })),
@@ -613,7 +604,7 @@ impl Picker {
                 let mut buf = Vec::new();
                 let mut indices = Vec::new();
                 if let Some(score) = p.indices(Utf32Str::new(&choice.label, &mut buf), &mut self.matcher, &mut indices) {
-                    let hl = indices.into_iter().filter_map(|c| choice.label.char_indices().nth(c as usize).map(|(b, ch)| b..b + ch.len_utf8())).collect();
+                    let hl = highlight_ranges(&choice.label, indices);
                     scored.push((score + 1, Item::Choice { ix, hl }));
                 } else if choice.detail.as_ref().is_some_and(|d| d.to_lowercase().contains(&text.trim().to_lowercase())) {
                     // Found by its detail too, after the ones whose label matches.
@@ -832,6 +823,15 @@ fn best_files(files: &[PathBuf], project: Option<&Project>, query: &str, limit: 
     }
     found.sort_by(order);
     Some(found)
+}
+
+/// The byte ranges of the chars a pattern matched, as `highlighted` wants them: in order and
+/// apart, which `StyledText` takes for granted. A pattern of several words appends each word's
+/// matches to `indices` in turn, so they come unsorted, and twice for a char two words match.
+fn highlight_ranges(text: &str, mut indices: Vec<u32>) -> Vec<Range<usize>> {
+    indices.sort_unstable();
+    indices.dedup();
+    indices.into_iter().filter_map(|c| text.char_indices().nth(c as usize).map(|(b, ch)| b..b + ch.len_utf8())).collect()
 }
 
 fn highlighted(text: SharedString, ranges: &[Range<usize>], color: Hsla) -> StyledText {
@@ -1253,5 +1253,28 @@ mod tests {
         let found = best_files(&files, Some(&project), "lib", 3, &AtomicBool::new(false)).unwrap();
         assert_eq!(found.iter().map(|&(_, ix)| ix).collect::<Vec<_>>(), [0, 1, 2]);
         assert!(best_files(&files, Some(&project), "lib", 3, &AtomicBool::new(true)).is_none(), "cancelled");
+    }
+
+    /// A query of several words gives one atom each, and `Pattern::indices` appends each
+    /// atom's matches in turn: not sorted, and a char two atoms match twice. `StyledText`
+    /// lays its highlights down in order without checking them (release builds), so unordered
+    /// ranges made run lengths that cut the `…` of "Open Folder…" in two, which panicked in
+    /// DirectWrite's text slicing on Windows.
+    #[test]
+    fn highlights_of_a_query_with_several_words_are_in_order() {
+        for (label, query) in [("Open Folder…", "fol op"), ("Open Folder…", "o op"), ("Find in Files…", "files find"), ("Çok açık…", "ık çok")] {
+            let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+            let (mut matcher, mut buf, mut indices) = (Matcher::new(Config::DEFAULT), Vec::new(), Vec::new());
+            pattern.indices(Utf32Str::new(label, &mut buf), &mut matcher, &mut indices).expect("the query matches");
+
+            let ranges = highlight_ranges(label, indices);
+            assert!(!ranges.is_empty());
+            for pair in ranges.windows(2) {
+                assert!(pair[0].end <= pair[1].start, "{query:?} in {label:?}: {pair:?} overlap or are out of order");
+            }
+            for range in &ranges {
+                assert!(label.is_char_boundary(range.start) && label.is_char_boundary(range.end), "{range:?} in {label:?}");
+            }
+        }
     }
 }
