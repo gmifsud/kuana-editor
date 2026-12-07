@@ -130,15 +130,37 @@ impl Workspace {
         }
         let text = |b: Option<Vec<u8>>| b.map(|b| String::from_utf8_lossy(&b).into_owned());
         let (base, ours, theirs) = (text(base).unwrap_or_default(), text(ours), text(theirs));
-        // Each side as the markers name it ("HEAD", a branch, "Stashed changes").
         if path.exists_on_host() {
-            self.open_path(path.clone(), window, cx);
-        }
-        let Some(file) = self.tab_for(&path, cx) else {
-            // Gone from the working tree (deleted on one side): only a whole side resolves it.
-            self.toast(ToastKind::Info, format!("{rel} was deleted on one side"), Some("Right-click it in the Commit panel for Accept Yours or Accept Theirs.".into()), cx);
+            self.open_path_then(path.clone(), window, cx, move |ws, file, window, cx| {
+                if let Some(file) = file.cloned() {
+                    ws.merge_in_tab(file, path, rel, base, ours, theirs, yours, window, cx);
+                }
+            });
             return;
-        };
+        }
+        match self.tab_for(&path, cx) {
+            // Still in a tab, though the file went.
+            Some(file) => self.merge_in_tab(file, path, rel, base, ours, theirs, yours, window, cx),
+            // Gone from the working tree (deleted on one side): only a whole side resolves it.
+            None => self.toast(ToastKind::Info, format!("{rel} was deleted on one side"), Some("Right-click it in the Commit panel for Accept Yours or Accept Theirs.".into()), cx),
+        }
+    }
+
+    /// The Merge view around a conflicted file's tab, once the tab has its text.
+    #[allow(clippy::too_many_arguments)]
+    fn merge_in_tab(
+        &mut self,
+        file: Entity<Editor>,
+        path: PathBuf,
+        rel: String,
+        base: String,
+        ours: Option<String>,
+        theirs: Option<String>,
+        yours: git::Side,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Each side as the markers name it ("HEAD", a branch, "Stashed changes").
         let labels = file
             .update(cx, |e, cx| e.conflicts(cx))
             .first()
@@ -634,14 +656,16 @@ impl Workspace {
             if !confirmed.await {
                 return;
             }
-            this.update_in(cx, |ws, window, cx| {
-                for rel in &blockers {
-                    if let Err(err) = crate::file_history::move_to_trash(&repo.join(rel)) {
-                        ws.toast(ToastKind::Error, format!("Couldn't move {rel} to the {}", trash_name()), Some(err.to_string()), cx);
-                        return;
-                    }
-                }
-                ws.execute_git(GitOp::Unstash { index, pop }, window, cx);
+            // Off the UI thread: the system's Trash can wait on other processes.
+            let failed = cx
+                .background_executor()
+                .spawn(async move {
+                    blockers.iter().find_map(|rel| crate::file_history::move_to_trash(&repo.join(rel)).err().map(|err| (rel.clone(), err)))
+                })
+                .await;
+            this.update_in(cx, |ws, window, cx| match failed {
+                Some((rel, err)) => ws.toast(ToastKind::Error, format!("Couldn't move {rel} to the {}", trash_name()), Some(err.to_string()), cx),
+                None => ws.execute_git(GitOp::Unstash { index, pop }, window, cx),
             })
             .ok();
         })
@@ -1091,7 +1115,9 @@ impl Workspace {
     pub(super) fn show_diff(&mut self, source: DiffSource, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<DiffView>> {
         // A Local History version needs no repository: paths show from the project.
         let repo = match &source {
-            DiffSource::History { path, .. } | DiffSource::Compare { path, with: crate::diff_view::Compared::Text { .. } | crate::diff_view::Compared::File(_) } => {
+            DiffSource::History { path, .. }
+            | DiffSource::Proposed { path, .. }
+            | DiffSource::Compare { path, with: crate::diff_view::Compared::Text { .. } | crate::diff_view::Compared::File(_) } => {
                 self.folders.as_ref().and_then(|p| p.folder_of(path)).map(Path::to_path_buf).or_else(|| path.parent().map(Path::to_path_buf))
             }
             _ => self.repo(cx),
@@ -1119,6 +1145,7 @@ impl Workspace {
         let subscription = cx.subscribe_in(diff, window, |ws, diff, event: &DiffViewEvent, window, cx| match event {
             DiffViewEvent::Close => ws.close_diff(diff, window, cx),
             DiffViewEvent::OpenFile(path) => ws.open_path(path.clone(), window, cx),
+            DiffViewEvent::Proposal { accepted } => ws.agent_proposal_decided(diff, *accepted, window, cx),
             DiffViewEvent::Restore { path, text } => {
                 // The version becomes the file: nothing left to compare.
                 ws.remove_item(&PaneItem::Diff(diff.clone()), window, cx);

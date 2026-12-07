@@ -3,6 +3,7 @@
 //! them. It looks the same on every platform. Changes apply and save right
 //! away; the files stay the source of truth and keep their comments.
 
+mod ai_page;
 mod keymap_page;
 mod window;
 
@@ -55,6 +56,8 @@ pub enum PreferencesEvent {
 pub enum Page {
     Appearance,
     Editor,
+    /// Model providers, agents, suggestions (`ai_page.rs`).
+    Ai,
     Saving,
     Languages,
     Extensions,
@@ -66,9 +69,10 @@ pub enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 10] = [
+    const ALL: [Page; 11] = [
         Page::Appearance,
         Page::Editor,
+        Page::Ai,
         Page::Saving,
         Page::Languages,
         Page::Extensions,
@@ -83,6 +87,7 @@ impl Page {
         match self {
             Page::Appearance => "Appearance",
             Page::Editor => "Editor",
+            Page::Ai => "AI",
             Page::Saving => "Saving",
             Page::Languages => "Languages",
             Page::Extensions => "Extensions",
@@ -98,6 +103,7 @@ impl Page {
         match self {
             Page::Appearance => "Color themes for the whole window",
             Page::Editor => "Font, indentation and line wrapping",
+            Page::Ai => "The model Kuana's agent and AI features use, coding agents, suggestions",
             Page::Saving => "When files are saved and what saving does",
             Page::Languages => "Per-language options, language servers and formatters",
             Page::Extensions => "More languages, themes and snippets; Zed's extensions work too",
@@ -113,6 +119,7 @@ impl Page {
         match self {
             Page::Appearance => Icon::Palette,
             Page::Editor => Icon::Type,
+            Page::Ai => Icon::Sparkle,
             Page::Saving => Icon::Save,
             Page::Languages => Icon::Braces,
             Page::Extensions => Icon::Puzzle,
@@ -130,6 +137,8 @@ impl Page {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Setting {
     OpenFolderIn,
+    PreviewTabs,
+    FollowSystemTheme,
     Theme,
     IconTheme,
     UiFontSize,
@@ -163,6 +172,12 @@ enum Setting {
     Minimap,
     MinimapWidth,
     EditPredictions,
+    ClaudeCode,
+    GeminiCli,
+    AgentNotifications,
+    AgentKeepAwake,
+    AgentFontSize,
+    DictationLanguage,
     VimMode,
     AutoSave,
     AutoSaveDelay,
@@ -184,7 +199,8 @@ enum Setting {
 }
 
 impl Setting {
-    const ALL: [Setting; 52] = [
+    const ALL: [Setting; 60] = [
+        Setting::FollowSystemTheme,
         Setting::Theme,
         Setting::IconTheme,
         Setting::UiFontSize,
@@ -217,9 +233,16 @@ impl Setting {
         Setting::Minimap,
         Setting::MinimapWidth,
         Setting::EditPredictions,
+        Setting::ClaudeCode,
+        Setting::GeminiCli,
+        Setting::AgentNotifications,
+        Setting::AgentKeepAwake,
+        Setting::AgentFontSize,
+        Setting::DictationLanguage,
         Setting::VimMode,
         Setting::TodoPatterns,
         Setting::OpenFolderIn,
+        Setting::PreviewTabs,
         Setting::AutoSave,
         Setting::AutoSaveDelay,
         Setting::FormatOnSave,
@@ -246,13 +269,14 @@ impl Setting {
 
     fn page(self) -> Page {
         match self {
-            Setting::Theme | Setting::IconTheme | Setting::UiFontSize | Setting::VisualEffects | Setting::UiStyle | Setting::SidebarDock | Setting::ToolsLocation | Setting::ProjectAvatar | Setting::CompactActivityBar => Page::Appearance,
+            Setting::FollowSystemTheme | Setting::Theme | Setting::IconTheme | Setting::UiFontSize | Setting::VisualEffects | Setting::UiStyle | Setting::SidebarDock | Setting::ToolsLocation | Setting::ProjectAvatar | Setting::CompactActivityBar => Page::Appearance,
             Setting::ZenFullScreen | Setting::ZenWidth | Setting::ZenLineNumbers | Setting::ZenTabs => Page::Appearance,
             Setting::BaseKeymap => Page::Keymap,
             Setting::FontFamily | Setting::FontSize | Setting::LineHeight => Page::Editor,
             Setting::TabSize | Setting::HardTabs | Setting::LinkedEditing | Setting::CursorBlink | Setting::SoftWrap => Page::Editor,
-            Setting::Rulers | Setting::ShowWhitespace | Setting::InlayHints | Setting::InlineValues | Setting::DocumentColors | Setting::SemanticTokens | Setting::CodeLens | Setting::VimMode | Setting::TodoPatterns | Setting::OpenFolderIn => Page::Editor,
-            Setting::Minimap | Setting::MinimapWidth | Setting::EditPredictions => Page::Editor,
+            Setting::Rulers | Setting::ShowWhitespace | Setting::InlayHints | Setting::InlineValues | Setting::DocumentColors | Setting::SemanticTokens | Setting::CodeLens | Setting::VimMode | Setting::TodoPatterns | Setting::OpenFolderIn | Setting::PreviewTabs => Page::Editor,
+            Setting::Minimap | Setting::MinimapWidth => Page::Editor,
+            Setting::EditPredictions | Setting::ClaudeCode | Setting::GeminiCli | Setting::AgentNotifications | Setting::AgentKeepAwake | Setting::AgentFontSize | Setting::DictationLanguage => Page::Ai,
             Setting::AutoSave
             | Setting::AutoSaveDelay
             | Setting::FormatOnSave
@@ -272,7 +296,7 @@ impl Setting {
 
     fn section(self) -> &'static str {
         match self {
-            Setting::Theme => "Theme",
+            Setting::FollowSystemTheme | Setting::Theme => "Theme",
             Setting::IconTheme => "File icons",
             Setting::UiFontSize => "Text",
             Setting::VisualEffects => "Effects",
@@ -288,9 +312,13 @@ impl Setting {
             Setting::SemanticTokens => "Colors",
             Setting::Minimap | Setting::MinimapWidth => "Minimap",
             Setting::EditPredictions => "Edit predictions",
+            Setting::ClaudeCode | Setting::GeminiCli => "Terminal agents",
+            Setting::AgentNotifications | Setting::AgentKeepAwake | Setting::AgentFontSize => "Sessions",
+            Setting::DictationLanguage => "Dictation",
             Setting::VimMode => "Vim",
             Setting::TodoPatterns => "TODO",
             Setting::OpenFolderIn => "Projects",
+            Setting::PreviewTabs => "Tabs",
             Setting::AutoSave | Setting::AutoSaveDelay => "Auto-save",
             Setting::FormatOnSave | Setting::TrimWhitespace | Setting::FinalNewline => "On save",
             Setting::TerminalFontFamily | Setting::TerminalFontSize => "Font",
@@ -305,6 +333,7 @@ impl Setting {
 
     fn label(self) -> &'static str {
         match self {
+            Setting::FollowSystemTheme => "Follow system light or dark mode",
             Setting::Theme => "Theme",
             Setting::IconTheme => "Icon theme",
             Setting::VisualEffects => "Visual effects",
@@ -328,6 +357,7 @@ impl Setting {
             Setting::Rulers => "Rulers",
             Setting::TodoPatterns => "TODO patterns",
             Setting::OpenFolderIn => "Open a folder",
+            Setting::PreviewTabs => "Preview tabs",
             Setting::ShowWhitespace => "Show whitespace",
             Setting::InlayHints => "Inlay hints",
             Setting::InlineValues => "Inline values while debugging",
@@ -339,6 +369,12 @@ impl Setting {
             Setting::Minimap => "Show minimap",
             Setting::MinimapWidth => "Width",
             Setting::EditPredictions => "Suggestions from",
+            Setting::ClaudeCode => "Connect to Claude Code",
+            Setting::GeminiCli => "Connect to Gemini CLI",
+            Setting::AgentNotifications => "Notify me",
+            Setting::AgentKeepAwake => "Keep the computer awake",
+            Setting::AgentFontSize => "Text size",
+            Setting::DictationLanguage => "Language",
             Setting::VimMode => "Vim mode",
             Setting::AutoSave => "Auto-save",
             Setting::AutoSaveDelay => "Delay",
@@ -362,6 +398,7 @@ impl Setting {
 
     fn description(self) -> &'static str {
         match self {
+            Setting::FollowSystemTheme => "Switches between a light and a dark theme with the system, without a restart. Pick one of each below.",
             Setting::Theme => "Add your own themes as .json files in the themes folder.",
             Setting::IconTheme => "File and folder icons. Extensions can add icon themes (Zed's work too).",
             Setting::VisualEffects => "Reduced uses solid colors instead of gradients; Minimal also drops shadows, glows and animations.",
@@ -384,6 +421,9 @@ impl Setting {
             Setting::SoftWrap => "Wrap long lines at the edge of the editor. Markdown and plain text wrap either way.",
             Setting::Rulers => "Columns for vertical guides, e.g. 80, 120. Empty uses .editorconfig's max_line_length.",
             Setting::OpenFolderIn => "What Open… does with a folder while a project is open: ask, open it in a new window or this one, or add it to the project.",
+            Setting::PreviewTabs => {
+                "A click in the file tree opens the file in a preview tab, its name in italics, which the next click replaces. A double click, an edit or a double click on the tab keeps it open."
+            }
             Setting::TodoPatterns => "Words that make a comment a TODO item, in any case, e.g. TODO, FIXME. Listed by Show TODO and highlighted in the editor.",
             Setting::ShowWhitespace => "Mark spaces with dots and tabs with lines.",
             Setting::InlayHints => "Types and parameter names from the language server, shown in the code.",
@@ -398,6 +438,21 @@ impl Setting {
             Setting::EditPredictions => {
                 "Code suggested after the caret as you type, accepted with Tab. Your code goes to the service only when one is chosen; sign in from the status bar."
             }
+            Setting::ClaudeCode => {
+                "Claude Code running in a terminal (its /ide command) sees your selection, reads the problems Kuana shows and proposes its edits as diffs to accept or reject here. Nothing leaves your machine through Kuana."
+            }
+            Setting::GeminiCli => {
+                "Gemini CLI running in a terminal (after /ide enable) knows which files are open and what's selected, and proposes its edits as diffs to accept or reject here. Nothing leaves your machine through Kuana."
+            }
+            Setting::AgentNotifications => {
+                "A system notification when a session finishes or needs your answer while you're in another window or app; clicking it takes you back to the session."
+            }
+            Setting::AgentKeepAwake => "While a session works, the computer doesn't fall asleep from being idle. The display may still turn off.",
+            Setting::AgentFontSize => "A session's messages, answers, steps and composer; the rest of the window keeps its own size.",
+            Setting::DictationLanguage if cfg!(target_os = "linux") => {
+                "What you speak into the mic in an agent's composer (or Edit → Dictate). Here it goes to a transcription service: set \"dictation\" → \"provider\" (openai, groq, or custom for a Whisper server) in settings.json."
+            }
+            Setting::DictationLanguage => "What you speak into the mic in an agent's composer (or Edit → Dictate). It's turned into text on this computer where the language allows.",
             Setting::VimMode => "Vim's Normal, Insert and Visual modes. The status bar shows the mode.",
             Setting::AutoSave => "Every mode but Off also saves when Kuana quits or a tab closes.",
             Setting::AutoSaveDelay => "How long after you stop typing.",
@@ -422,6 +477,7 @@ impl Setting {
     /// More words people may search for.
     fn keywords(self) -> &'static str {
         match self {
+            Setting::FollowSystemTheme => "system os mode light dark automatic auto switch follow night day light_theme dark_theme",
             Setting::Theme => "color scheme dark light appearance",
             Setting::IconTheme => "icons file icons folder icon theme",
             Setting::VisualEffects => "reduce simple simplify plain flat minimal gradient shadow glow animation transition motion effects decoration",
@@ -445,6 +501,7 @@ impl Setting {
             Setting::Rulers => "ruler guide column line length margin 80",
             Setting::TodoPatterns => "todo fixme hack xxx comments tasks patterns",
             Setting::OpenFolderIn => "open folder project window new add multi root workspace folders ask",
+            Setting::PreviewTabs => "preview tab italic single click file tree replace temporary transient keep open",
             Setting::ShowWhitespace => "whitespace spaces tabs invisible characters dots render",
             Setting::InlayHints => "inlay hints types parameters names language server",
             Setting::InlineValues => "inline values debugger debug variables paused breakpoint",
@@ -456,6 +513,12 @@ impl Setting {
             Setting::Minimap => "minimap overview scrollbar outline map document preview scroll",
             Setting::MinimapWidth => "minimap width size pixels",
             Setting::EditPredictions => "ai copilot github edit predictions inline suggestions ghost text completion autocomplete llm",
+            Setting::ClaudeCode => "ai claude code anthropic agent ide integration terminal selection diagnostics",
+            Setting::GeminiCli => "ai gemini cli google agent ide companion integration terminal selection diff",
+            Setting::AgentNotifications => "ai agent session notification notify alert finished done needs answer permission dock badge",
+            Setting::AgentKeepAwake => "ai agent session keep awake sleep caffeinate power idle prevent",
+            Setting::AgentFontSize => "ai agent session chat font text size bigger smaller zoom read messages",
+            Setting::DictationLanguage => "dictation dictate voice speech to text microphone mic talk speak language transcribe whisper",
             Setting::VimMode => "vim vi modal normal insert visual keys",
             Setting::AutoSave => "autosave save automatically",
             Setting::AutoSaveDelay => "autosave milliseconds idle",
@@ -507,6 +570,11 @@ enum Menu {
     ToolsLocation,
     PullStrategy,
     EditPredictions,
+    AiProvider,
+    AiModel,
+    AiEffort,
+    AiCompletionModel,
+    DictationLanguage,
     LanguageServer,
     Formatter,
     /// One of an extension's settings (which one: `Preferences::ext_menu`).
@@ -710,6 +778,11 @@ pub struct Preferences {
     file_error: Option<String>,
     /// Writes typed text a moment after typing stops.
     commit_task: Option<Task<()>>,
+    /// The AI page's state and fields (`ai_page.rs`).
+    ai: ai_page::AiPage,
+    ai_key: Entity<Editor>,
+    ai_url: Entity<Editor>,
+    ai_model: Entity<Editor>,
     /// Where each dropdown's button was last drawn (by `Menu`), and the open
     /// one's list for this frame.
     menu_anchors: [Rc<Cell<Bounds<Pixels>>>; Menu::COUNT],
@@ -751,6 +824,9 @@ impl Preferences {
         let keymap = cx.new(|cx| KeymapPage::new(window, cx));
         let extension_url = cx.new(|cx| Editor::single_line("Git URL of an extension (Zed extensions work too)", cx));
         let registry_query = cx.new(|cx| Editor::single_line("Search available extensions", cx));
+        let ai_key = cx.new(|cx| Editor::password("Paste a key to save it", cx));
+        let ai_url = cx.new(|cx| Editor::single_line("The provider's usual address", cx));
+        let ai_model = cx.new(|cx| Editor::single_line("A model's id", cx));
         let mut subscriptions = vec![
             // A grammar finished building, an extension came or went.
             cx.observe_global::<ExtensionsChanged>(|this, cx| {
@@ -771,7 +847,7 @@ impl Preferences {
             cx.subscribe(&registry_query, |_, _, _: &EditorEvent, cx| cx.notify()),
             cx.subscribe(&keymap, |_, _, event: &PreferencesEvent, cx| cx.emit(clone_event(event))),
         ];
-        for field in [&shell, &rulers, &todo_patterns, &server_command, &formatter_command] {
+        for field in [&shell, &rulers, &todo_patterns, &server_command, &formatter_command, &ai_url, &ai_model] {
             subscriptions.push(cx.subscribe(field, |this, _, _: &EditorEvent, cx| this.schedule_commit(cx)));
         }
         let settings = Settings::get(cx).clone();
@@ -805,6 +881,10 @@ impl Preferences {
             keymap,
             file_error: settings_file_error(),
             commit_task: None,
+            ai: Default::default(),
+            ai_key,
+            ai_url,
+            ai_model,
             menu_anchors: Default::default(),
             overlay: None,
             extension_url,
@@ -827,6 +907,7 @@ impl Preferences {
             this.add_run_row(run, cx);
         }
         this.load_language_fields(cx);
+        this.fill_ai_fields(cx);
         this
     }
 
@@ -937,13 +1018,25 @@ impl Preferences {
     }
 
     fn choose_theme(&mut self, name: SharedString, cx: &mut Context<Self>) {
-        theme::apply_theme(&name, cx);
-        let result = if name.as_ref() == theme::DEFAULT_THEME && Settings::get(cx).theme.is_none() {
-            Ok(())
-        } else {
-            Settings::set("theme", name.as_ref().into())
-        };
+        let result = theme::save_choice(&name, cx);
         self.write(result, cx);
+        // Following the system, a theme for the other mode waits for it.
+        if theme::follows_system(Settings::get(cx)) {
+            theme::apply_wanted(cx);
+        } else {
+            theme::apply_theme(&name, cx);
+        }
+    }
+
+    /// The Follow system switch: `"theme": "System"`, the shown theme going on
+    /// for its mode (the other mode keeps its own); off, the theme shown now stays.
+    fn toggle_follow_system(&mut self, cx: &mut Context<Self>) {
+        let settings = Settings::get(cx).clone();
+        let shown = Theme::get(cx).clone();
+        let keys = theme::follow_system_keys(!theme::follows_system(&settings), &shown.name, shown.appearance);
+        let result = theme::write_keys(keys);
+        self.write(result, cx);
+        theme::apply_wanted(cx);
     }
 
     fn schedule_commit(&mut self, cx: &mut Context<Self>) {
@@ -1039,6 +1132,7 @@ impl Preferences {
                 Settings::set("run_configurations", Value::Array(list))
             });
         }
+        results.extend(self.commit_ai_fields(cx));
         for ((extension, key), field) in &self.ext_fields {
             let text = field.editor.read(cx).text(cx);
             let value = if field.number {
@@ -1574,6 +1668,7 @@ impl Preferences {
             Page::Languages => return self.render_languages(window, cx).into_any_element(),
             Page::Extensions => return self.render_extensions(window, cx).into_any_element(),
             Page::Trust => return self.render_trust(window, cx).into_any_element(),
+            Page::Ai => return self.render_ai(window, cx).into_any_element(),
             Page::Keymap => {
                 let theme = Theme::get(cx).clone();
                 let row = self.render_setting(Setting::BaseKeymap, window, cx);
@@ -1697,6 +1792,12 @@ impl Preferences {
         });
         let control: AnyElement = match setting {
             Setting::Theme => return self.render_themes(cx).into_any_element(),
+            Setting::FollowSystemTheme => div()
+                .id("pref-theme-follow-system")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_follow_system(cx)))
+                .child(switch(theme::follows_system(&settings), &theme))
+                .into_any_element(),
             Setting::RunConfigurations => return self.render_runs(window, cx).into_any_element(),
             Setting::FontFamily | Setting::TerminalFontFamily => {
                 let (trigger, list) = self.render_font_menu(setting == Setting::TerminalFontFamily, window, cx);
@@ -1837,6 +1938,7 @@ impl Preferences {
                     this.write(Settings::set_open_folder_in(OpenFolderIn::ALL[ix]), cx);
                 })
             }
+            Setting::PreviewTabs => self.switch_with_default("pref-preview-tabs", "preview_tabs", settings.preview_tabs, true, cx),
             Setting::SidebarDock => {
                 let current = settings.sidebar_dock();
                 let options = SidebarDock::ALL.iter().map(|d| (sidebar_dock_label(*d).into(), *d == current)).collect();
@@ -1899,6 +2001,46 @@ impl Preferences {
                 })
             }
             Setting::AutoFetch => self.switch_with_default("pref-auto-fetch", "auto_fetch", settings.auto_fetch, true, cx),
+            Setting::ClaudeCode => self.switch_with_default("pref-claude-code", "claude_code_integration", settings.claude_code_integration, true, cx),
+            Setting::GeminiCli => self.switch_with_default("pref-gemini-cli", "gemini_cli_integration", settings.gemini_cli_integration, true, cx),
+            Setting::AgentNotifications => self.switch_with_default("pref-agent-notify", "agent_notifications", settings.agent_notifications, true, cx),
+            Setting::AgentKeepAwake => self.switch_with_default("pref-agent-awake", "agent_keep_awake", settings.agent_keep_awake, true, cx),
+            Setting::DictationLanguage => {
+                const SYSTEM: &str = "The system's language";
+                let current = settings.dictation.as_ref().and_then(|d| d.language.clone());
+                let mut options: Vec<(SharedString, bool)> = vec![(SYSTEM.into(), current.is_none())];
+                options.extend(crate::dictation::LANGUAGES.iter().map(|(tag, name)| (SharedString::from(*name), current.as_deref() == Some(*tag))));
+                let label = match &current {
+                    None => SYSTEM.to_string(),
+                    Some(tag) => crate::dictation::LANGUAGES.iter().find(|(t, _)| t == tag).map_or_else(|| tag.clone(), |(_, name)| name.to_string()),
+                };
+                self.dropdown(Menu::DictationLanguage, label.into(), px(220.), options, cx, move |this, ix, _, cx| {
+                    this.menu = None;
+                    let language = ix.checked_sub(1).map(|ix| crate::dictation::LANGUAGES[ix].0);
+                    let written = Settings::update("dictation", move |old| {
+                        let mut object = old.and_then(|v| v.as_object().cloned()).unwrap_or_default();
+                        match language {
+                            Some(tag) => {
+                                object.insert("language".into(), json!(tag));
+                            }
+                            None => {
+                                object.remove("language");
+                            }
+                        }
+                        (!object.is_empty()).then_some(serde_json::Value::Object(object))
+                    });
+                    this.write(written, cx);
+                })
+            }
+            Setting::AgentFontSize => {
+                let (min, max) = (*crate::settings::AGENT_FONT_SIZES.start(), *crate::settings::AGENT_FONT_SIZES.end());
+                let size = settings.agent_font_size();
+                self.stepper("pref-agent-font-size", format!("{size}"), size > min, size < max, cx, move |this, step, cx| {
+                    let size = (Settings::get(cx).agent_font_size().round() + step as f32).clamp(min, max);
+                    let default = crate::settings::DEFAULT_AGENT_FONT_SIZE;
+                    this.set_or_default("agent_font_size", json!(size), json!(default), cx);
+                })
+            }
             Setting::ShellIntegration => {
                 self.switch_with_default("pref-shell-integration", "terminal_shell_integration", settings.terminal_shell_integration, true, cx)
             }
@@ -2253,9 +2395,15 @@ impl Preferences {
             cx.global::<ThemeRegistry>().entries.iter().map(|e| (e.theme.clone(), e.path.is_some())).collect();
         entries.sort_by_key(|(t, _)| t.appearance == Appearance::Light);
         let errors = cx.global::<ThemeRegistry>().errors.clone();
+        // Following the system, each group has its chosen theme, the shown one among them.
+        let settings = Settings::get(cx);
+        let follows = theme::follows_system(settings);
+        let chosen = [Appearance::Light, Appearance::Dark].map(|a| theme::wanted(settings, a));
         let cards: Vec<(Appearance, AnyElement)> = entries.into_iter().enumerate().map(|(ix, (t, custom))| {
             let appearance = t.appearance;
             let selected = t.name == theme.name;
+            // Each group checks its own mode's choice (`chosen` is light, then dark).
+            let picked = if follows { chosen[usize::from(appearance == Appearance::Dark)] == t.name.as_ref() } else { selected };
             let name = t.name.clone();
             // A few lines of "code" in the theme's own colors, painted rather
             // than laid out: a page of cards made of divs took most of a
@@ -2317,7 +2465,7 @@ impl Preferences {
                         .text_color(t.text)
                         .child(div().flex_1().min_w_0().truncate().child(t.name.clone()))
                         .when(custom, |el| el.child(div().text_size(px(10.5)).text_color(t.text_dim).child("Custom")))
-                        .when(selected, |el| el.child(icon_el(Icon::CircleCheck, px(13.), t.accent.into()))),
+                        .when(picked, |el| el.child(icon_el(Icon::CircleCheck, px(13.), t.accent.into()))),
                 );
             (appearance, card.into_any_element())
         }).collect();
@@ -2326,7 +2474,8 @@ impl Preferences {
         const PER_ROW: usize = 4;
         let mut groups: Vec<AnyElement> = Vec::new();
         let (dark, light): (Vec<_>, Vec<_>) = cards.into_iter().partition(|(a, _)| *a == Appearance::Dark);
-        for (title, cards) in [("Dark", dark), ("Light", light)] {
+        let titles = if follows { ["Dark: used while the system is dark", "Light: used while the system is light"] } else { ["Dark", "Light"] };
+        for (title, cards) in [(titles[0], dark), (titles[1], light)] {
             if cards.is_empty() {
                 continue;
             }
@@ -2521,7 +2670,8 @@ impl Preferences {
             if answer.await != Ok(0) {
                 return;
             }
-            let result = extensions::uninstall(&extension.path);
+            let path = extension.path.clone();
+            let result = cx.background_executor().spawn(async move { extensions::uninstall(&path) }).await;
             this.update(cx, |this, cx| {
                 this.extension_status = Some(match result {
                     Ok(()) => (false, format!("Removed {}", extension.name)),
@@ -3107,7 +3257,7 @@ fn page_sections(page: Page) -> Vec<&'static str> {
 /// The `settings.json` key a row resets; empty for rows without one.
 fn setting_key(setting: Setting) -> &'static str {
     match setting {
-        Setting::Theme | Setting::RunConfigurations => "",
+        Setting::Theme | Setting::FollowSystemTheme | Setting::RunConfigurations => "",
         Setting::BaseKeymap => "base_keymap",
         Setting::FontFamily => "editor_font_family",
         Setting::FontSize => "editor_font_size",
@@ -3130,6 +3280,7 @@ fn setting_key(setting: Setting) -> &'static str {
         Setting::Rulers => "rulers",
         Setting::TodoPatterns => "todo_patterns",
         Setting::OpenFolderIn => "open_folder_in",
+        Setting::PreviewTabs => "preview_tabs",
         Setting::ShowWhitespace => "show_whitespace",
         Setting::InlayHints => "inlay_hints",
         Setting::InlineValues => "inline_values",
@@ -3141,6 +3292,12 @@ fn setting_key(setting: Setting) -> &'static str {
         Setting::Minimap => "minimap",
         Setting::MinimapWidth => "minimap_width",
         Setting::EditPredictions => "edit_prediction_provider",
+        Setting::ClaudeCode => "claude_code_integration",
+        Setting::GeminiCli => "gemini_cli_integration",
+        Setting::AgentNotifications => "agent_notifications",
+        Setting::AgentKeepAwake => "agent_keep_awake",
+        Setting::AgentFontSize => "agent_font_size",
+        Setting::DictationLanguage => "dictation",
         Setting::VimMode => "vim_mode",
         Setting::AutoSave => "auto_save",
         Setting::AutoSaveDelay => "auto_save_delay",

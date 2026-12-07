@@ -20,6 +20,13 @@ split commands. Pinned tabs stay first, show a pin (click it to unpin) and are k
 Others / Close All. The panes, as rows and columns, their tabs, sizes and pins come back with the
 project.
 
+A click on a file in the tree opens it in a **preview tab**, its name in italics: clicking another
+file replaces it, so browsing a project leaves one tab per pane rather than a tab per file glanced
+at. The tab stays (a tab like any other) once you edit the file, double-click it in the tree or
+double-click the tab, pin it, split it, or choose Keep Tab Open from its menu. Enter in the tree
+and files opened any other way (Go to File, a link, a search result) get a tab that stays.
+`preview_tabs: false` (Settings → Editor → Tabs) makes every click open a tab.
+
 ## Zen mode
 
 **Toggle Zen Mode** (View → Zen Mode, or Find Action) hides everything but the editor: the
@@ -94,9 +101,10 @@ An extension's language brings its own in a `[postfix]` table of its `config.tom
 
 ## Edit predictions
 
-Kuana can show code suggested after the caret as dimmed ghost text, from **GitHub Copilot**. It's
-off until you choose it: Settings → Editor → Edit predictions → GitHub Copilot (or
-`"edit_prediction_provider": "copilot"` in `settings.json`). Your code goes to GitHub only then.
+Kuana can show code suggested after the caret as dimmed ghost text, from **GitHub Copilot** or
+from [your own AI model](ai.md#tab-completion). It's off until you choose one: Settings → AI → Edit
+predictions (or `"edit_prediction_provider": "copilot"` / `"ai"` in `settings.json`). Your code goes
+to GitHub, or to your model's provider, only then. The rest of this section is about Copilot.
 
 - The status bar's **Install Copilot** installs GitHub's Copilot language server
   (`@github/copilot-language-server`, from npm, into Kuana's own folder; one on your PATH is used
@@ -123,9 +131,69 @@ off until you choose it: Settings → Editor → Edit predictions → GitHub Cop
 Suggestions show with one caret and nothing selected, and in Vim mode only in Insert mode. On a line
 that soft wrap breaks, nothing shows until the caret is on a line that fits.
 
-For chat and agents, use the tools you already have: Claude Code, Codex or Gemini CLI run in
-Kuana's terminal, and Kuana picks up the files they change (the Git gutter and the Commit view show
-what they did, Local History undoes it).
+For agents, Kuana has [agent sessions](ai.md#agent-sessions): Kuana's own agent, Claude, Codex,
+Gemini CLI and others in a tab beside your code. Agents you run in Kuana's terminal work too, and
+Kuana picks up the files they change (the Git gutter and the Commit view show what they did, Local
+History undoes it). Claude Code and Gemini CLI go further: they connect to Kuana, as below.
+
+## Claude Code
+
+[Claude Code](https://claude.com/claude-code) running in a terminal connects to Kuana the way it
+connects to VS Code and JetBrains IDEs (its `/ide` command), so it works with what you see:
+
+- **It sees your selection.** Claude knows which file you're in and what you've selected, so
+  "this function" means the one you're looking at. **Add to Claude Context** (⌥⌘K / Ctrl+Alt+K in the JetBrains and Sublime
+  Text keymaps; the editor's right-click menu; Find Action) puts the file, or its selected lines, in
+  Claude's prompt.
+- **It reads the problems Kuana shows**: language servers', linters' and Kuana's own, open files
+  and the rest.
+- **Its edits come as diffs.** When Claude asks to change a file (not in its auto-accept mode), the
+  change opens in a **Proposed by Claude Code** tab beside the file: the file as it is, unsaved
+  edits included, against Claude's version. **Accept** lets Claude make the change (it writes the
+  file, and its tab shows the new text; Local History keeps what it was, "Before an agent's
+  edit"); **Reject**, or closing the tab, turns it down. Answering in the terminal instead closes
+  the tab.
+
+Run `claude` in Kuana's terminal and it connects by itself. Started in another terminal, in the
+project's folder, type `/ide` and pick Kuana (or start it with `claude --ide`). While it's
+connected the status bar shows **Claude** with a green light. One Kuana window per project: each
+window offers its own folders.
+
+In a [remote project](remote.md) (SSH, WSL, a container), run `claude` there: in Kuana's terminal,
+which is a shell on that machine, or in any terminal there, in the project's folder. Kuana's
+server on that machine listens for it and passes the connection on to the window through the
+existing connection, so Claude sees and names that machine's paths and nothing needs to be open on
+its firewall. That needs Claude Code on that machine (Kuana looks when the project opens or
+reconnects).
+
+Nothing goes anywhere through Kuana: the connection is on your machine (a local port, with a lock
+file in `~/.claude/ide` holding its key; for a remote project, a port and a lock file on that
+machine, which go when the window closes or disconnects). It's on once Claude Code has run on the
+machine the project is on; Settings → AI → Terminal agents → **Connect to Claude Code**
+(`"claude_code_integration": false`) turns it off.
+
+## Gemini CLI
+
+[Gemini CLI](https://github.com/google-gemini/gemini-cli) running in a terminal connects to Kuana
+through its IDE companion protocol, as it does to VS Code:
+
+- **It knows what you're working on**: the files open in Kuana's tabs, the most recently used
+  first (up to ten), and in the current one where the caret is and what's selected.
+- **Its edits come as diffs.** When Gemini asks to change a file, the change opens in a **Proposed
+  by Gemini CLI** tab beside the file, as Claude Code's do. **Accept** lets Gemini make the change
+  (it writes the file; Local History keeps what it was); **Reject**, or closing the tab, turns it
+  down. Answering in the terminal instead closes the tab.
+
+Turn it on once in Gemini CLI with `/ide enable`; from then on `gemini` started in Kuana's terminal,
+or in another terminal in the project's folder, connects by itself (`/ide status` lists the files it
+sees). While it's connected the status bar shows **Gemini** with a green light. With the same project
+open in two windows, a `gemini` in a window's terminal connects to that window.
+
+Nothing goes anywhere through Kuana: the connection is on your machine (a local port, with a
+discovery file in the temp folder's `gemini-ide-<your user id>` holding its key). It's on once
+Gemini CLI has run on your machine (`~/.gemini` exists), for local projects (not
+[remote ones](remote.md)); Settings → AI → Terminal agents → **Connect to Gemini CLI**
+(`"gemini_cli_integration": false`) turns it off.
 
 ## Multibuffers
 

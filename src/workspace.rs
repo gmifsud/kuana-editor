@@ -88,7 +88,11 @@ use crate::ui::{
 mod activity_bar;
 mod app_menu;
 mod background;
+mod agents;
 mod bookmarks;
+mod agent_ide;
+mod claude_ide;
+mod gemini_ide;
 mod commands;
 mod compare;
 mod file_tree;
@@ -96,6 +100,8 @@ mod folders;
 mod repos;
 mod git_ops;
 mod import;
+mod inline_assist;
+mod commit_draft;
 mod copilot;
 mod database;
 mod extension_ui;
@@ -106,6 +112,7 @@ mod menus;
 mod multibuffer;
 mod nav_history;
 mod navigation;
+mod opening;
 mod pane;
 mod remote;
 mod pane_tree;
@@ -133,8 +140,17 @@ mod watching;
 mod welcome;
 mod windows;
 mod zen;
+#[cfg(test)]
+mod harness;
+#[cfg(test)]
+mod opening_tests;
+#[cfg(test)]
+mod saving_tests;
+#[cfg(test)]
+mod session_tests;
 use self::{
     file_tree::*,
+    opening::TabMode,
     pane::{Pane, PaneChrome, PaneEvent, file_drop_overlay},
     pane_tree::{Axis, Member, PaneTree, Side, SplitId, can_split, pane_toward},
     tab_bar::*,
@@ -144,6 +160,7 @@ use self::{
     windows::*,
 };
 pub use self::{
+    agents::{show_dictation_error, show_notified_session},
     bookmarks::GoToBookmark,
     extension_ui::{ToggleExtensionView, handle_extension_request},
     sessions::update_recent_projects,
@@ -200,6 +217,9 @@ actions!(
         ToggleCompactActivityBar,
         /// Everything but the editor hidden, its text centered (`workspace/zen.rs`).
         ToggleZenMode,
+        /// The active file, or its selected lines, into Claude Code's prompt
+        /// (`workspace/claude_ide.rs`).
+        AddToClaudeContext,
         /// Another editor's settings, shortcuts and snippets (`workspace/import.rs`).
         ImportSettings,
         ToggleProblems,
@@ -303,6 +323,21 @@ actions!(
         ToggleCommit,
         /// The Database view in the sidebar.
         ToggleDatabase,
+        /// The Agents view in the sidebar (`workspace/agents.rs`).
+        ToggleAgents,
+        /// A new session with the agent used last (Kuana Agent at first).
+        NewAgentSession,
+        /// The selection (or file) into an agent session's composer.
+        AskAgent,
+        /// Asks an agent to fix the problem at the caret.
+        FixWithAgent,
+        /// An agent explains the selection (or the definition around the caret).
+        ExplainWithAgent,
+        /// The Commit view's message written by the AI model (`commit_draft.rs`).
+        WriteCommitMessage,
+        /// The selection rewritten (or code written at the caret) by the AI
+        /// model, as a proposed change (`workspace/inline_assist.rs`).
+        InlineAssist,
         NewDatabaseConnection,
         /// The Database panel (query results) in the bottom area.
         ToggleDatabaseResults,
@@ -369,6 +404,8 @@ enum SidebarMode {
     Commit,
     /// Database connections and their objects (`crate::database::view`).
     Database,
+    /// Agent sessions (`crate::agents::sidebar`).
+    Agents,
     /// A view an extension adds (`extension_ui`), by its slot.
     Extension(u16),
 }
@@ -409,6 +446,8 @@ enum ToastButton {
     Reconnect,
     /// Open the project in its dev container (`offer_dev_container`).
     OpenInDevContainer,
+    /// Show the Agents view (a session in the background needs the user).
+    ShowAgents,
 }
 
 impl ToastButton {
@@ -420,6 +459,7 @@ impl ToastButton {
             ToastButton::InstallExtension(_) => "Install",
             ToastButton::Reconnect => "Reconnect",
             ToastButton::OpenInDevContainer => "Open in Container",
+            ToastButton::ShowAgents => "Show",
         }
     }
 }
@@ -620,6 +660,8 @@ enum TabAction {
     CloseAll,
     CloseToTheRight,
     TogglePin,
+    /// A preview tab becomes a tab like any other.
+    KeepOpen,
     SplitRight,
     SplitDown,
     SelectInTree,
@@ -806,14 +848,14 @@ const TAB_OVERFLOW_WIDTH: f32 = 48.0;
 /// without aiming (an icon-only tab is `TAB_ICON_WIDTH`). ⌥-dragging the strip
 /// moves the window from anywhere on it (`Pane::render_tab_bar`).
 const TAB_DRAG_ROOM: f32 = 88.0;
-/// A tab's padding, icon, gaps and close button, around its name.
-const TAB_CHROME: f32 = 63.0;
-/// The error dot and its gap, when the file has errors.
-const TAB_ERROR_DOT: f32 = 12.0;
-/// A compact tab's padding, icon and gap: no close button (see `TabSlot::Compact`).
-const TAB_COMPACT_CHROME: f32 = 39.0;
-/// Narrower than this, a compact tab couldn't show a character and "…": icon only.
-const TAB_COMPACT_MIN: f32 = 54.0;
+/// A tab's padding, icon and gap, around its name. Nothing else takes room:
+/// the close button is laid over the name's end on hover (`tab_close`), the
+/// unsaved mark sits on the icon, errors underline the name.
+const TAB_CHROME: f32 = 45.0;
+/// A pinned tab's pin (it unpins) and its gap, after the name.
+const TAB_PIN: f32 = 21.0;
+/// Narrower than this, a tab couldn't show a character and "…": icon only.
+const TAB_COMPACT_MIN: f32 = 60.0;
 
 
 
@@ -899,6 +941,12 @@ pub struct Workspace {
     recent: Vec<PathBuf>,
     /// Back / Forward (`workspace/nav_history.rs`).
     nav: crate::nav_history::NavHistory,
+    /// Files being opened (`workspace/opening.rs`): the last one asked for,
+    /// which the next one's tab waits for, and how many aren't shown yet.
+    opening: Option<futures::future::Shared<Task<()>>>,
+    opens: usize,
+    /// What runs in a restored tab once its file is read, by its editor.
+    when_loaded: HashMap<EntityId, Vec<opening::WhenLoaded>>,
     /// Remote projects (`workspace/remote.rs`): the host being connected to,
     /// the project waiting for its host to come back, and the task watching
     /// the project's connection.
@@ -928,6 +976,16 @@ pub struct Workspace {
     git_panel: Entity<GitPanel>,
     /// The Database view.
     database: Entity<DatabaseView>,
+    /// The Agents view.
+    agents_view: Entity<crate::agents::sidebar::AgentsView>,
+    /// The agent sessions' tabs' subscriptions, by view.
+    agent_tabs: HashMap<EntityId, Vec<Subscription>>,
+    /// Each open session heard once (by its id), whatever tabs show it.
+    agent_sessions: HashMap<String, Subscription>,
+    /// The agent a new session starts with (the one chosen last).
+    last_agent: String,
+    /// The Commit view's message being written by the AI model (`commit_draft.rs`).
+    commit_draft: Option<Task<()>>,
     /// The Database panel: the last SQL run's results.
     db_results: Entity<QueryResults>,
     /// The last SQL run: its editor and its statements' ranges (Output's rows go to them).
@@ -949,6 +1007,9 @@ pub struct Workspace {
     ext_problems: extension_ui::ProblemMap,
     /// What extensions' code keeps in this window: status items, timers, events on their way.
     ext_runtime: extension_ui::ExtensionRuntime,
+    /// Terminal agents' connections to this window, Claude Code's and Gemini
+    /// CLI's (`workspace/agent_ide.rs`).
+    agents: agent_ide::AgentBridges,
     /// The Files view.
     tree: Entity<ProjectTree>,
     /// The shells in the bottom area.
@@ -987,6 +1048,9 @@ pub struct Workspace {
     merged_git: std::cell::RefCell<Option<(Vec<(usize, usize)>, Arc<HashMap<PathBuf, git::Change>>, Arc<HashSet<PathBuf>>)>>,
     /// Project folders opened before, newest first.
     recent_projects: Vec<PathBuf>,
+    /// What the Welcome screen knows of its recent projects and files on
+    /// disk, checked in the background (`welcome::WelcomeDisk`).
+    welcome_disk: std::cell::RefCell<welcome::WelcomeDisk>,
     toasts: Vec<Toast>,
     next_toast: usize,
     context_menu: Option<OpenContextMenu>,
@@ -1095,7 +1159,11 @@ impl Workspace {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
         // Its Push and Merge windows go with it.
-        cx.on_release(|ws: &mut Self, cx| ws.close_tool_windows(cx)).detach();
+        cx.on_release(|ws: &mut Self, cx| {
+            ws.close_tool_windows(cx);
+            ws.close_agent_sessions(cx);
+        })
+        .detach();
         let find_bar = cx.new(FindBar::new);
         let find_subscription = cx.subscribe_in(&find_bar, window, |ws, _, event: &FindBarEvent, window, cx| match event {
             FindBarEvent::Dismissed => {
@@ -1113,17 +1181,23 @@ impl Workspace {
             GitPanelEvent::OpenFile(path) => ws.open_path(path.clone(), window, cx),
             GitPanelEvent::OpenMerge(path) => ws.show_merge(path.clone(), window, cx),
             GitPanelEvent::Menu { file, staged, position } => ws.open_git_file_menu(file.clone(), *staged, *position, window, cx),
+            GitPanelEvent::DraftMessage { all, untracked, notes } => ws.draft_commit_message(*all, untracked.clone(), notes.clone(), cx),
+            GitPanelEvent::StopDraft => ws.commit_draft_ended(cx),
         });
         let tree = cx.new(ProjectTree::new);
         let tree_subscription = cx.subscribe_in(&tree, window, |ws, _, event: &TreeEvent, window, cx| match event {
             TreeEvent::Open { path, focus } => {
-                ws.open_path(path.clone(), window, cx);
+                let focus = *focus;
                 // A click shows the file and leaves the keyboard in the tree (typing
-                // searches it), unless opening it asked something first: the
-                // question has the keyboard then.
-                if !*focus && ws.active_item(cx).is_some_and(|item| item.focus_handle(cx).is_focused(window)) {
-                    window.focus(&ws.tree.focus_handle(cx));
-                }
+                // searches it), once its tab has it.
+                // A click opens a preview tab, which the next click replaces; a
+                // double click (its second click) or Enter keeps the tab.
+                let mode = if focus { TabMode::Keep } else { TabMode::Preview };
+                ws.open_from_tree(path.clone(), mode, window, cx, move |ws, _, window, cx| {
+                    if !focus && ws.active_item(cx).is_some_and(|item| item.focus_handle(cx).is_focused(window)) {
+                        window.focus(&ws.tree.focus_handle(cx));
+                    }
+                });
             }
             TreeEvent::Menu { path, is_dir, position } => ws.open_tree_menu(path.clone(), *is_dir, *position, window, cx),
             TreeEvent::SpaceMenu { position } => ws.open_tree_space_menu(*position, window, cx),
@@ -1202,6 +1276,8 @@ impl Workspace {
             }
         });
         let database = cx.new(DatabaseView::new);
+        let agents_view = cx.new(crate::agents::sidebar::AgentsView::new);
+        let agents_subscription = cx.subscribe_in(&agents_view, window, |ws, _, event, window, cx| ws.on_agents_view(event, window, cx));
         let database_subscription = cx.subscribe_in(&database, window, |ws, _, event: &DatabaseEvent, window, cx| ws.on_database_event(event, window, cx));
         // SQL files' ▶ marks show while a connection exists.
         let db_model = database.read(cx).model().clone();
@@ -1251,6 +1327,8 @@ impl Workspace {
         let quit = cx.on_app_quit(|ws, cx| {
             // Programs extensions left running end with Kuana.
             extensions::ui_host::quitting();
+            // Agents stop being offered this window (their discovery files go).
+            ws.stop_agents();
             if ws.auto_save != AutoSave::Off {
                 ws.auto_save_all(true, cx);
             }
@@ -1318,6 +1396,8 @@ impl Workspace {
             cx.observe_global_in::<extensions::ExtensionsChanged>(window, |ws, window, cx| ws.extensions_changed(window, cx));
         // A folder was trusted or stopped being trusted (here or in another window).
         let trust_observer = cx.observe_global::<crate::trust::TrustChanged>(|ws, cx| ws.trust_changed(cx));
+        // Agents' connections follow their settings (they need the window to answer).
+        let claude_observer = cx.observe_global_in::<Settings>(window, |ws, window, cx| ws.sync_agents(window, cx));
         // Extensions load before the first window: it asks for what they wait for.
         cx.defer_in(window, |ws, window, cx| ws.offer_wasi_sdk(window, cx));
         // Downloads run on other threads: redraw the status bar's progress
@@ -1412,6 +1492,9 @@ impl Workspace {
             folders_gone: HashSet::new(),
             recent: Vec::new(),
             nav: Default::default(),
+            opening: None,
+            opens: 0,
+            when_loaded: HashMap::new(),
             connecting: None,
             reconnecting: None,
             connection_task: None,
@@ -1429,6 +1512,11 @@ impl Workspace {
             second_width: px(state.second_sidebar_width.unwrap_or(280.).clamp(SIDEBAR_MIN_WIDTH, 4000.)),
             git_panel,
             database,
+            agents_view,
+            agent_tabs: HashMap::new(),
+            agent_sessions: HashMap::new(),
+            last_agent: SessionState::load().last_agent.unwrap_or_else(|| crate::agents::store::KUANA_AGENT.to_string()),
+            commit_draft: None,
             db_results,
             db_run: None,
             has_db_results: false,
@@ -1440,6 +1528,7 @@ impl Workspace {
             has_ext_panel: false,
             ext_problems: HashMap::new(),
             ext_runtime: extension_ui::ExtensionRuntime::for_window(cx.entity_id().as_u64()),
+            agents: Default::default(),
             tree,
             terminals,
             problems,
@@ -1457,6 +1546,7 @@ impl Workspace {
             merged_git: Default::default(),
             git,
             recent_projects: state.recent_projects.clone(),
+            welcome_disk: Default::default(),
             toasts: Vec::new(),
             next_toast: 0,
             context_menu: None,
@@ -1505,11 +1595,19 @@ impl Workspace {
                 preferences_observer,
                 extensions_observer,
                 trust_observer,
+                agents_subscription,
+                claude_observer,
                 lsp_subscription,
                 documents_subscription,
                 lsp_observer,
                 servers_observer,
                 cx.observe_window_bounds(window, |ws, window, cx| ws.remember_placement(window, cx)),
+                // The system switched between light and dark: so does a theme following it.
+                cx.observe_window_appearance(window, |ws, window, cx| {
+                    if let Some(problem) = crate::theme::system_appearance_changed(window.appearance(), cx) {
+                        ws.report_config_problems(vec![problem], cx);
+                    }
+                }),
             ],
         };
         // Problems with settings.json / keymap.json found at startup.
@@ -1532,92 +1630,6 @@ impl Workspace {
         }
     }
 
-    pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_path_as(path, false, window, cx);
-    }
-
-    /// `binary`: a file that looks binary opens as text too (Open Anyway).
-    fn open_path_as(&mut self, path: PathBuf, binary: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let path = crate::paths::canonicalize(&path).unwrap_or(path);
-        if path.is_dir_on_host() {
-            self.set_root(path, window, cx);
-            return;
-        }
-        // Open already (a preview or diff of it doesn't count).
-        let open = self.items(cx).into_iter().find(|t| t.is_file() && t.path(cx).as_deref() == Some(path.as_path()));
-        if let Some(item) = open {
-            self.activate_item(&item, window, cx);
-            return;
-        }
-        // Open without a tab already (a workspace edit changed it): that one,
-        // edits and undo history included.
-        if let Some(doc) = self.documents.read(cx).get(&path, cx) {
-            let editor = cx.new(|cx| Editor::with_document(doc, cx));
-            self.add_tab(PaneItem::from(editor), window, cx);
-            return;
-        }
-        let mut large = false;
-        let opened = if crate::preview::is_image(&path) {
-            crate::fs::metadata(&path).map(|_| PaneItem::from(cx.new(|cx| ImageView::new(path.clone(), cx))))
-        } else {
-            let read = if binary { Document::open_anyway(&path) } else { Document::open(&path) };
-            match read {
-                Err(err) if BinaryFile::is(&err) => return self.ask_to_open_binary(path, window, cx),
-                read => read.map(|doc| {
-                    large = doc.large;
-                    PaneItem::from(cx.new(|cx| Editor::new(doc, cx)))
-                }),
-            }
-        };
-        match opened {
-            Ok(item) => {
-                if large {
-                    let detail = "Highlighting, linting and language servers are off for files this big.";
-                    self.toast(ToastKind::Info, "Opened as plain text", Some(detail.into()), cx);
-                }
-                self.add_tab(item, window, cx);
-            }
-            Err(err) => {
-                let message = format!("Couldn't open {}", path.display());
-                let detail = err.to_string();
-                let _ = window.prompt(PromptLevel::Critical, &message, Some(&detail), &["OK"], cx);
-            }
-        }
-    }
-
-    /// A file that looks binary opens as text only when asked to (Open
-    /// Anyway), as in VS Code.
-    fn ask_to_open_binary(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-        let message = format!("“{name}” looks like a binary file");
-        let detail = "As text it may not show correctly, and saving it can damage it.";
-        let answer = window.prompt(PromptLevel::Warning, &message, Some(detail), &["Open Anyway", "Cancel"], cx);
-        cx.spawn_in(window, async move |this, cx| {
-            if answer.await == Ok(0) {
-                this.update_in(cx, |ws, window, cx| ws.open_path_as(path, true, window, cx)).ok();
-            }
-        })
-        .detach();
-    }
-
-    /// Opens a file at a 1-based line and column (from terminal output).
-    fn open_at(&mut self, path: PathBuf, line: Option<u32>, column: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
-        let path = crate::paths::canonicalize(&path).unwrap_or(path);
-        self.navigate(window, cx, |ws, window, cx| {
-            ws.open_path(path.clone(), window, cx);
-            let (Some(line), Some(editor)) = (line, ws.tab_for(&path, cx)) else { return };
-            editor.update(cx, |e, cx| {
-                let row = (line as usize).saturating_sub(1).min(e.doc.read(cx).line_count().saturating_sub(1));
-                let start = e.doc.read(cx).line_start(row);
-                let text = e.doc.read(cx).line_text(row);
-                let col = column.map_or(0, |c| c as usize).saturating_sub(1);
-                let offset = start + text.char_indices().nth(col).map_or(text.len(), |(i, _)| i);
-                e.go_to(offset, window, cx);
-            });
-            window.focus(&editor.focus_handle(cx));
-        });
-    }
-
     fn add_tab(&mut self, item: PaneItem, window: &mut Window, cx: &mut Context<Self>) {
         let at = self.insert_tab(item, false, window, cx);
         let pane = self.active_pane.clone();
@@ -1629,15 +1641,21 @@ impl Workspace {
     /// dots, errors), so only a tab that's shown, or whose look changed,
     /// redraws anything.
     fn insert_tab(&mut self, item: PaneItem, pinned: bool, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        self.insert_tab_at(item, pinned, None, window, cx)
+    }
+
+    /// `insert_tab` at `at` (None: after the current tab).
+    fn insert_tab_at(&mut self, item: PaneItem, pinned: bool, at: Option<usize>, window: &mut Window, cx: &mut Context<Self>) -> usize {
         match &item {
             PaneItem::Editor(editor) => self.add_editor(editor, window, cx),
             PaneItem::Diff(diff) => self.add_diff(diff, window, cx),
             PaneItem::Excerpts(view) => self.add_multibuffer(view, window, cx),
             PaneItem::Preview(preview) => self.add_preview(preview, window, cx),
+            PaneItem::Agent(view) => self.add_agent_tab(view, window, cx),
             PaneItem::Image(_) => {}
         }
         self.active_pane.update(cx, |pane, cx| {
-            let at = pane.next_slot();
+            let at = at.unwrap_or_else(|| pane.next_slot());
             pane.insert(item, at, pinned, cx)
         })
     }
@@ -1773,8 +1791,15 @@ impl Workspace {
 
     /// A restored tab read its file (or couldn't: it closes).
     fn tab_loaded(&mut self, editor: &Entity<Editor>, event: &EditorLoaded, window: &mut Window, cx: &mut Context<Self>) {
+        let waiting = self.when_loaded.remove(&editor.entity_id()).unwrap_or_default();
         match &event.error {
-            None => self.file_opened(editor, cx),
+            None => {
+                self.file_opened(editor, cx);
+                // What was to happen in the tab once it had its text (a jump to a line).
+                for run in waiting {
+                    run(self, window, cx);
+                }
+            }
             Some(err) => {
                 let name = editor.read(cx).doc.read(cx).file_name();
                 self.toast(ToastKind::Error, format!("Couldn't open {name}"), Some(err.clone()), cx);
@@ -1805,23 +1830,54 @@ impl Workspace {
                     self.load_tab(&editor, cx);
                 }
             }
-            PaneItem::Image(_) | PaneItem::Diff(_) | PaneItem::Excerpts(_) => {}
+            PaneItem::Image(_) | PaneItem::Diff(_) | PaneItem::Excerpts(_) | PaneItem::Agent(_) => {}
         }
     }
 
-    /// Reads a restored tab's file; for a split of one, the tab holding the
-    /// restored state reads it (the document is theirs together). A failure
-    /// is reported (and the tab closed) through `EditorLoaded`.
+    /// Reads a restored tab's file off the UI thread, for a tab that's
+    /// shown: its text comes a moment later (`EditorLoaded`, which also
+    /// reports a failure and closes the tab). What needs the text at once
+    /// uses `load_tab_now`.
     fn load_tab(&mut self, editor: &Entity<Editor>, cx: &mut Context<Self>) {
-        if editor.read(cx).is_loaded() {
+        let Some(reader) = self.reader_of(editor, cx) else { return };
+        if reader.read(cx).is_loading() {
             return;
         }
-        let reader = match editor.read(cx).unloaded().is_some() {
+        // No file to read (untitled): its kept text comes back at once.
+        let Some(job) = reader.update(cx, |e, cx| e.load_job(cx)) else {
+            let _ = reader.update(cx, |e, cx| e.load(cx));
+            return;
+        };
+        let reader = reader.downgrade();
+        cx.spawn(async move |_, cx| {
+            let read = cx.background_executor().spawn(async move { job() }).await;
+            reader
+                .update(cx, |e, cx| {
+                    let _ = e.finish_load(Some(read), cx);
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Reads a restored tab's file here and now, for what's about to use
+    /// its text (an edit from outside the tab, an agent or extension reading it).
+    fn load_tab_now(&mut self, editor: &Entity<Editor>, cx: &mut Context<Self>) {
+        if let Some(reader) = self.reader_of(editor, cx) {
+            let _ = reader.update(cx, |e, cx| e.load(cx));
+        }
+    }
+
+    /// The tab that reads the file of a restored tab not read yet: itself,
+    /// or for a split of one, the tab holding the restored state (the
+    /// document is theirs together). None for a tab that has its text.
+    fn reader_of(&self, editor: &Entity<Editor>, cx: &App) -> Option<Entity<Editor>> {
+        if editor.read(cx).is_loaded() {
+            return None;
+        }
+        match editor.read(cx).unloaded().is_some() {
             true => Some(editor.clone()),
             false => self.siblings(editor, cx).into_iter().find(|s| s.read(cx).unloaded().is_some()),
-        };
-        if let Some(reader) = reader {
-            let _ = reader.update(cx, |e, cx| e.load(cx));
         }
     }
 
@@ -1956,6 +2012,11 @@ impl Workspace {
                 self.open_path(path.clone(), window, cx);
                 cx.notify();
             }
+            PaneEvent::AttachPaths(paths) => {
+                if let Some(view) = pane.read(cx).active_item().and_then(|item| item.agent().cloned()) {
+                    self.attach_paths(&view, paths.clone(), window, cx);
+                }
+            }
         }
     }
 
@@ -1964,6 +2025,7 @@ impl Workspace {
     /// pane told during the workspace's render wouldn't be redrawn.
     fn sync_panes(&mut self, cx: &mut Context<Self>) {
         let panes = self.center.panes();
+        let (git_paths, git_ignored) = self.all_git_paths(cx);
         for pane in &panes {
             let active = *pane == self.active_pane;
             // Under a title bar row, no pane's strip is along the window's top.
@@ -1980,7 +2042,10 @@ impl Workspace {
                 left: (at_top && self.center.at_left(pane)).then(|| self.editor_left(cx)),
                 menu_open: self.context_menu.is_some(),
             };
-            pane.update(cx, |p, cx| p.set_chrome(chrome, cx));
+            pane.update(cx, |p, cx| {
+                p.set_chrome(chrome, cx);
+                p.set_git(git_paths.clone(), git_ignored.clone(), cx);
+            });
         }
     }
 }
@@ -2123,13 +2188,16 @@ mod tests {
         assert_eq!(fit_tabs(&[300., 300., 300.], 1, 600.), vec![Fixed(200.), Fixed(200.), Fixed(200.)]);
         assert_eq!(fit_tabs(&[80., 300., 250.], 0, 500.), vec![Natural, Fixed(210.), Fixed(210.)]);
         assert_eq!(fit_tabs(&[80., 300., 150.], 0, 500.), vec![Natural, Fixed(270.), Natural]);
-        // Crowded: the current tab keeps its name, the others drop their close
-        // buttons and keep what they can of theirs.
+        // Crowded: the current tab keeps its name, the others keep what they
+        // can of theirs.
         let slots = fit_tabs(&[150.; 6], 2, 500.);
         assert_eq!(slots[2], Fixed(TAB_ACTIVE_MIN));
-        assert!(slots.iter().enumerate().all(|(i, s)| i == 2 || *s == Compact(72.)));
+        assert!(slots.iter().enumerate().all(|(i, s)| i == 2 || *s == Fixed(72.)));
         // A short name stays whole there.
-        assert_eq!(fit_tabs(&[90., 150., 150., 150.], 3, 360.)[0], Compact(66.));
+        assert_eq!(
+            fit_tabs(&[40., 150., 150., 150., 150.], 4, 400.),
+            vec![Natural, Fixed(73.), Fixed(73.), Fixed(73.), Fixed(TAB_ACTIVE_MIN)]
+        );
         // Not even ~3 characters: icons.
         let slots = fit_tabs(&[150.; 8], 2, 450.);
         assert!(slots.iter().enumerate().all(|(i, s)| i == 2 || matches!(s, Icon(_))));
@@ -2141,7 +2209,7 @@ mod tests {
         let widths: f32 = slots
             .iter()
             .map(|s| match s {
-                Fixed(w) | Compact(w) | Icon(w) => *w,
+                Fixed(w) | Icon(w) => *w,
                 _ => 0.,
             })
             .sum();
@@ -2150,7 +2218,7 @@ mod tests {
         // the menu, and gets all of it (enough for the start of its name).
         let slots = fit_tabs(&[88.; 7], 6, 209.);
         assert_eq!(slots[6], Fixed(88.));
-        assert_eq!(slots[5], Compact(64.));
+        assert_eq!(slots[5], Fixed(73.));
         assert_eq!(slots.iter().filter(|s| **s == Hidden).count(), 5);
         // A strip narrower than the current tab's least and the menu: the
         // current tab narrows so both still fit (a narrow window's pane).

@@ -75,6 +75,28 @@ pub struct Item {
     pub blocks: Vec<Block>,
 }
 
+/// Calls `f` with every piece of inline text in `blocks`: paragraphs,
+/// headings, list items, quotes, table cells.
+pub fn for_each_inline(blocks: &mut [Block], f: &mut dyn FnMut(&mut Inline)) {
+    for block in blocks {
+        match block {
+            Block::Heading(_, inline) | Block::Paragraph(inline) => f(inline),
+            Block::Quote(inner) | Block::Center(inner) => for_each_inline(inner, f),
+            Block::List { items, .. } => {
+                for item in items {
+                    for_each_inline(&mut item.blocks, f);
+                }
+            }
+            Block::Table { rows, .. } => {
+                for inline in rows.iter_mut().flatten() {
+                    f(inline);
+                }
+            }
+            Block::Image { .. } | Block::Code { .. } | Block::Rule => {}
+        }
+    }
+}
+
 /// The document's blocks. Code is highlighted and images found here, once per
 /// version, not per frame; `base` is the document's folder (for relative images).
 pub fn parse(markdown: &str, base: Option<&Path>) -> Vec<Block> {
@@ -641,6 +663,26 @@ pub struct Draw {
     pub on_code: Option<Rc<dyn Fn(CodeAction, &mut Window, &mut App)>>,
     /// The code block whose Copy button shows a check (by its `ix`).
     pub copied: Option<usize>,
+    /// Selectable text: the selection the pieces share, and the first part
+    /// of their keys (a message's index); None draws plain text.
+    pub selection: Option<(Rc<crate::selectable_text::TextSelection>, usize)>,
+    /// The next piece's number (pieces are numbered in drawing order).
+    pub pieces: std::cell::Cell<usize>,
+    /// Long code lines wrap (an agent's narrow column, where they couldn't
+    /// be read otherwise) instead of being cut.
+    pub wrap_code: bool,
+}
+
+impl Draw {
+    /// `text` as the next piece, selectable, when the drawing has a
+    /// selection; else `text` back.
+    fn piece(&self, content: SharedString, text: StyledText, links: Vec<(Range<usize>, String)>, cx: &App) -> Result<AnyElement, StyledText> {
+        let Some((selection, base)) = self.selection.as_ref() else { return Err(text) };
+        let n = self.pieces.get();
+        self.pieces.set(n + 1);
+        let color = Theme::get(cx).selection.into();
+        Ok(crate::selectable_text::SelectableText::new((*base, n), content, text, selection.clone(), links, color).into_any_element())
+    }
 }
 
 /// A code block's button was clicked.
@@ -682,10 +724,10 @@ fn render_block(block: &Block, ix: usize, d: &Draw, cx: &App) -> AnyElement {
                 .line_height(px(size * 1.3))
                 .font_weight(FontWeight::SEMIBOLD)
                 .when(*level <= 2, |el| el.pb_1p5().border_b_1().border_color(theme.border_subtle))
-                .child(render_inline(inline, ("md-heading", ix), cx))
+                .child(render_inline(inline, ("md-heading", ix), d, cx))
                 .into_any_element()
         }
-        Block::Paragraph(inline) => render_inline(inline, ("md-p", ix), cx),
+        Block::Paragraph(inline) => render_inline(inline, ("md-p", ix), d, cx),
         Block::Image { src, alt, path, width } => {
             match path {
                 Some(path) => img(path.clone())
@@ -716,7 +758,7 @@ fn render_block(block: &Block, ix: usize, d: &Draw, cx: &App) -> AnyElement {
                 .font(font(theme.mono_font.clone()))
                 .text_size(px((theme.editor_font_size - 1.) * d.zoom))
                 .line_height(px(line))
-                .child(highlighted_code(text, highlights, cx))
+                .child(highlighted_code(text, highlights, d, cx))
                 .when_some(d.on_code.clone(), |el, on_code| {
                     el.child(code_buttons(ix, text, command.as_deref(), group, on_code, d.copied == Some(ix), cx).top(px(bar_top)).right(px(bar_top)))
                 })
@@ -781,7 +823,7 @@ fn render_block(block: &Block, ix: usize, d: &Draw, cx: &App) -> AnyElement {
                     .when(r > 0, |el| el.border_t_1().border_color(theme.border_subtle))
                     .when(r == 0, |el| el.bg(theme.panel).font_weight(FontWeight::SEMIBOLD))
                     .children(row.iter().enumerate().map(|(c, cell)| {
-                        let cell_el = div().flex_1().min_w_0().px_2().py_1().child(render_inline(cell, ("md-cell", (ix * 100 + r) * 100 + c), cx));
+                        let cell_el = div().flex_1().min_w_0().px_2().py_1().child(render_inline(cell, ("md-cell", (ix * 100 + r) * 100 + c), d, cx));
                         match aligns.get(c) {
                             Some(Alignment::Center) => cell_el.flex().justify_center(),
                             Some(Alignment::Right) => cell_el.flex().justify_end(),
@@ -896,31 +938,55 @@ fn shell_command(lang: &str, text: &str) -> Option<String> {
 }
 
 /// Styled text; links open in the browser when clicked.
-fn render_inline(inline: &Inline, id: (&'static str, usize), cx: &App) -> AnyElement {
-    let theme = Theme::get(cx);
-    let highlights: Vec<(Range<usize>, HighlightStyle)> = inline
-        .styles
-        .iter()
-        .filter(|(r, _)| r.start < r.end)
-        .map(|(range, style)| {
-            let mut h = HighlightStyle::default();
-            match style {
-                Style::Bold => h.font_weight = Some(FontWeight::BOLD),
-                Style::Italic => h.font_style = Some(FontStyle::Italic),
-                Style::Strike => h.strikethrough = Some(StrikethroughStyle { thickness: px(1.), color: None }),
-                Style::Code => {
-                    h.background_color = Some(theme.hover.into());
-                    h.color = Some(theme.syntax.string.into());
-                }
-                Style::Link => {
-                    h.color = Some(theme.accent.into());
-                    h.underline = Some(UnderlineStyle { thickness: px(1.), color: None, wavy: false });
-                }
+/// An inline's styles as GPUI's text takes them: ranges in order that don't
+/// overlap (it lays runs one after another by length), each with what every
+/// style over it makes together. Markdown's styles nest (bold around italic,
+/// a link around code); a link's color is the one that shows.
+fn text_highlights(styles: &[(Range<usize>, Style)], theme: &Theme) -> Vec<(Range<usize>, HighlightStyle)> {
+    let look = |style: &Style| {
+        let mut h = HighlightStyle::default();
+        match style {
+            Style::Bold => h.font_weight = Some(FontWeight::BOLD),
+            Style::Italic => h.font_style = Some(FontStyle::Italic),
+            Style::Strike => h.strikethrough = Some(StrikethroughStyle { thickness: px(1.), color: None }),
+            Style::Code => {
+                h.background_color = Some(theme.hover.into());
+                h.color = Some(theme.syntax.string.into());
             }
-            (range.clone(), h)
-        })
-        .collect();
-    let text = StyledText::new(SharedString::from(inline.text.clone())).with_highlights(highlights);
+            Style::Link => {
+                h.color = Some(theme.accent.into());
+                h.underline = Some(UnderlineStyle { thickness: px(1.), color: None, wavy: false });
+            }
+        }
+        h
+    };
+    let mut styles: Vec<&(Range<usize>, Style)> = styles.iter().filter(|(r, _)| r.start < r.end).collect();
+    // Applied in this order, links last.
+    styles.sort_by_key(|(_, style)| *style == Style::Link);
+    let mut cuts: Vec<usize> = styles.iter().flat_map(|(r, _)| [r.start, r.end]).collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    for pair in cuts.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        let Some(h) = styles.iter().filter(|(r, _)| r.start <= start && end <= r.end).map(|(_, style)| look(style)).reduce(HighlightStyle::highlight) else {
+            continue;
+        };
+        match out.last_mut() {
+            Some((last, same)) if last.end == start && *same == h => last.end = end,
+            _ => out.push((start..end, h)),
+        }
+    }
+    out
+}
+
+fn render_inline(inline: &Inline, id: (&'static str, usize), d: &Draw, cx: &App) -> AnyElement {
+    let highlights = text_highlights(&inline.styles, Theme::get(cx));
+    let content = SharedString::from(inline.text.clone());
+    let text = match d.piece(content.clone(), StyledText::new(content).with_highlights(highlights), inline.links.clone(), cx) {
+        Ok(piece) => return div().child(piece).into_any_element(),
+        Err(text) => text,
+    };
     if inline.links.is_empty() {
         return div().child(text).into_any_element();
     }
@@ -957,21 +1023,43 @@ fn code_highlights(lang: &str, text: &str) -> Vec<(Range<usize>, Highlight)> {
     Syntax::new(language, &rope).highlights(&rope, 0..text.len())
 }
 
-fn highlighted_code(text: &str, highlights: &[(Range<usize>, Highlight)], cx: &App) -> AnyElement {
+fn highlighted_code(text: &str, highlights: &[(Range<usize>, Highlight)], d: &Draw, cx: &App) -> AnyElement {
     let theme = Theme::get(cx);
     let highlights = highlights
         .iter()
         .map(|(range, kind)| (range.clone(), HighlightStyle { color: Some(theme.highlight_color(*kind)), ..Default::default() }));
     div()
-        .whitespace_nowrap()
-        .overflow_hidden()
-        .child(StyledText::new(SharedString::from(text.to_string())).with_highlights(highlights))
+        .map(|el| if d.wrap_code { el.whitespace_normal() } else { el.whitespace_nowrap().overflow_hidden() })
+        .map(|el| {
+            let content = SharedString::from(text.to_string());
+            // Code is selectable too, where the drawing's text is.
+            match d.piece(content.clone(), StyledText::new(content).with_highlights(highlights), Vec::new(), cx) {
+                Ok(piece) => el.child(piece),
+                Err(styled) => el.child(styled),
+            }
+        })
         .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_styles_become_runs_in_order() {
+        let theme = Theme::blank_for_tests();
+        // "a **b *c* d** e" and a linked code span: bold 2..7 around italic 4..5,
+        // code 9..12 inside a link 9..12, given inner first as the parser does.
+        let styles = vec![(4..5, Style::Italic), (2..7, Style::Bold), (9..12, Style::Link), (9..12, Style::Code)];
+        let runs = text_highlights(&styles, &theme);
+        let ranges: Vec<Range<usize>> = runs.iter().map(|(r, _)| r.clone()).collect();
+        assert_eq!(ranges, vec![2..4, 4..5, 5..7, 9..12]);
+        assert!(runs[1].1.font_weight == Some(FontWeight::BOLD) && runs[1].1.font_style == Some(FontStyle::Italic));
+        // The link's color and underline win over the code's color; its background stays.
+        let link = runs[3].1;
+        assert_eq!(link.color, Some(theme.accent.into()));
+        assert!(link.underline.is_some() && link.background_color.is_some());
+    }
 
     #[test]
     fn parses_common_markdown() {

@@ -439,6 +439,15 @@ pub struct Editor {
     /// See `debug_value_rows`: (document, version, tree, values, paused row).
     debug_values: (Option<(u64, u64, u64, usize, usize)>, Arc<Vec<(usize, String)>>),
     marked_range: Option<Range<usize>>,
+    /// A multi-line field's rows when last laid out: its view (sized by
+    /// `content_height`) hears when they change.
+    drawn_rows: usize,
+    /// A multi-line field's own text size (an agent's composer follows the
+    /// chat's), else the UI's.
+    text_size: Option<Pixels>,
+    /// Words are being dictated into it (`crate::dictation`): the marked
+    /// text is them, drawn dimmed until final.
+    dictating: bool,
     indent_unit: String,
     /// Display width of a tab character (and of an indent level with tabs).
     tab_size: usize,
@@ -542,6 +551,8 @@ pub struct Editor {
     lens_hits: Vec<(Bounds<Pixels>, crate::document::CodeLens)>,
     /// A restored tab whose file isn't read yet (`load` reads it).
     unloaded: Option<Unloaded>,
+    /// Its file is being read in the background (`load_job`).
+    loading: bool,
     /// Showing only some lines of the document (see `excerpt.rs`).
     excerpt: Option<excerpt::Excerpt>,
     /// The document's id and version as this editor last saw them (its own
@@ -637,6 +648,9 @@ impl Editor {
             semantic_task: None,
             semantic_retries: 0,
             marked_range: None,
+            drawn_rows: 1,
+            text_size: None,
+            dictating: false,
             indent_unit: String::new(),
             tab_size: file_settings.tab_size,
             file_settings,
@@ -690,6 +704,7 @@ impl Editor {
             conflict_hits: Vec::new(),
             lens_hits: Vec::new(),
             unloaded: None,
+            loading: false,
             excerpt: None,
         }
     }
@@ -1032,6 +1047,11 @@ impl Editor {
 
     pub fn selections(&self) -> &[Selection] {
         &self.selections
+    }
+
+    /// Changes whenever the selections do.
+    pub fn selections_generation(&self) -> u64 {
+        self.selections_generation
     }
 
     /// The selections touching bytes `range` (an end on either of its ends
@@ -1513,13 +1533,17 @@ impl Editor {
     /// Applies one edit per selection. The closure returns the replaced range,
     /// the new text, and where the cursor lands within the new text (`None`
     /// selects the whole inserted text).
-    /// Returns where each selection's new text went, in their order.
+    /// Returns where each selection's new text went, in their order
+    /// (nothing when the document takes no edits).
     fn edit_selections(
         &mut self,
         kind: EditKind,
         cx: &mut Context<Self>,
         mut f: impl FnMut(&Document, &Selection) -> (Range<usize>, String, Option<usize>),
     ) -> Vec<Range<usize>> {
+        if !self.takes_edits(cx) {
+            return Vec::new();
+        }
         let before = self.selections.clone();
         let mut edits = Vec::with_capacity(before.len());
         let mut placements = Vec::with_capacity(before.len());
@@ -1566,6 +1590,9 @@ impl Editor {
         kind: EditKind,
         cx: &mut Context<Self>,
     ) {
+        if !self.takes_edits(cx) {
+            return;
+        }
         edits.sort_by_key(|e| e.0.start);
         edits.dedup_by(|a, b| a.0 == b.0);
         let map = |offset: usize, edits: &[(Range<usize>, String)]| {
@@ -1597,6 +1624,13 @@ impl Editor {
         self.after_edit(cx);
     }
 
+    /// Whether an edit here changes the text (see `Document::takes_edits`).
+    /// The edits below that move carets as their text goes in check it
+    /// first: refused, the text is unchanged and so are the carets.
+    fn takes_edits(&self, cx: &App) -> bool {
+        self.doc.read(cx).takes_edits()
+    }
+
     fn after_edit(&mut self, cx: &mut Context<Self>) {
         self.doc.as_mut(cx).set_selections_after(&self.selections);
         self.schedule_inlay_hints(cx);
@@ -1606,6 +1640,46 @@ impl Editor {
         self.edited(cx);
         self.prediction_edited(cx);
         cx.notify();
+    }
+
+    /// Dictated words (`crate::dictation`) in place of `range` (the words heard
+    /// before them), marked as text being composed until they're `done`, the
+    /// caret after them; the range they take now.
+    pub fn dictate(&mut self, range: Range<usize>, text: &str, done: bool, cx: &mut Context<Self>) -> Range<usize> {
+        let len = self.doc.read(cx).len();
+        let range = range.start.min(len)..range.end.min(len);
+        let before = self.selections.clone();
+        let new = self.change_doc(cx, |doc| doc.edit(vec![(range, text.to_string())], &before, EditKind::Other));
+        let new = new[0].clone();
+        self.set_selections(vec![Selection::cursor(new.end)], 0, cx);
+        self.marked_range = (!done && !new.is_empty()).then_some(new.clone());
+        self.dictating = !done;
+        self.reveal_primary = true;
+        self.after_edit(cx);
+        new
+    }
+
+    /// Dictate (any editor; an agent's composer takes it first, with its
+    /// project's words as hints): starts or stops dictating here.
+    fn dictate_into(&mut self, _: &crate::dictation::Dictate, _: &mut Window, cx: &mut Context<Self>) {
+        let hints: Vec<String> = self.doc.read(cx).path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).into_iter().collect();
+        let editor = cx.entity();
+        cx.defer(move |cx| crate::dictation::toggle(&editor, hints, cx));
+    }
+
+    /// Dictation is over: what's marked stays as typed text.
+    pub fn end_dictation(&mut self, cx: &mut Context<Self>) {
+        if self.dictating {
+            self.dictating = false;
+            self.marked_range = None;
+            cx.notify();
+        }
+    }
+
+    /// Puts `text` in place of the selections, as typing it would (a prompt
+    /// names files dropped on it).
+    pub fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.insert(text, cx);
     }
 
     fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -1838,14 +1912,24 @@ impl Editor {
         let theme = Theme::get(cx);
         match self.mode {
             EditorMode::Full => px(theme.editor_font_size),
-            EditorMode::SingleLine | EditorMode::MultiLine => px(theme.ui_font_size + 0.5),
+            EditorMode::SingleLine => px(theme.ui_font_size + 0.5),
+            EditorMode::MultiLine => self.text_size.unwrap_or(px(theme.ui_font_size + 0.5)),
+        }
+    }
+
+    /// A multi-line field's text size (None: the UI's), its lines spaced to it.
+    pub fn set_text_size(&mut self, size: Option<Pixels>, cx: &mut Context<Self>) {
+        if self.text_size != size {
+            self.text_size = size;
+            cx.notify();
         }
     }
 
     fn line_height(&self, cx: &App) -> Pixels {
         match self.mode {
             EditorMode::Full => px(Theme::get(cx).editor_line_height),
-            EditorMode::SingleLine | EditorMode::MultiLine => px(20.),
+            EditorMode::SingleLine => px(20.),
+            EditorMode::MultiLine => self.text_size.map_or(px(20.), |size| px((f32::from(size) * 1.4).round().max(20.))),
         }
     }
 
@@ -2519,6 +2603,35 @@ impl Editor {
         self.wrap.as_ref().map_or(self.doc.read(cx).line_count(), WrapMap::row_count)
     }
 
+    /// How tall the text is now, its changed lines wrapped first at the
+    /// width it was last drawn at: a field that grows with what's typed (an
+    /// agent's prompt) asks this before it's drawn, so a line that has just
+    /// started wrapping gets its row in the same frame.
+    pub fn measured_height(&mut self, cx: &mut Context<Self>) -> Pixels {
+        if self.layout.is_some() {
+            self.sync_wrap(cx);
+        }
+        self.content_height(cx)
+    }
+
+    /// How tall the text is (its rows as last laid out): a text field that
+    /// grows with what's typed (an agent's prompt) sizes itself by it.
+    pub fn content_height(&self, cx: &App) -> Pixels {
+        let doc = self.doc.read(cx);
+        let lines = doc.line_count();
+        // Soft wrap's rows are made when it's drawn. For text changed since:
+        // its rows then, give or take the lines added or taken out since, so a
+        // keystroke on a wrapped line keeps its rows (counting lines alone
+        // shrank it to one row and back every keystroke); a line that has
+        // just started wrapping gets its row a frame later (`drawn_rows`).
+        let rows = match &self.wrap {
+            Some(wrap) if wrap.version == doc.version() => wrap.row_count(),
+            Some(wrap) => (wrap.row_count() + lines).saturating_sub(wrap.line_count()).max(lines),
+            None => lines,
+        };
+        self.line_height(cx) * rows.max(1) as f32
+    }
+
     fn first_display_row(&self, row: usize) -> usize {
         self.wrap.as_ref().map_or(row, |w| w.first_display_row(row))
     }
@@ -3051,6 +3164,9 @@ impl Editor {
     }
 
     fn duplicate_line(&mut self, _: &DuplicateLine, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.takes_edits(cx) {
+            return;
+        }
         // Each block's text is inserted after it; cursors move onto the copy.
         let blocks = self.selected_row_blocks(cx);
         let mut edits = Vec::new();
@@ -3081,6 +3197,9 @@ impl Editor {
     }
 
     fn move_lines(&mut self, up: bool, cx: &mut Context<Self>) {
+        if !self.takes_edits(cx) {
+            return;
+        }
         let blocks = self.selected_row_blocks(cx);
         let last_row = self.doc.read(cx).line_count() - 1;
         if (up && blocks.first().is_some_and(|b| b.start == 0)) || (!up && blocks.last().is_some_and(|b| b.end > last_row)) {
@@ -3201,6 +3320,16 @@ impl Editor {
     }
 
     fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        // Escape while dictating here ends it, taking its words back out:
+        // asked of the dictation itself, since it listens (or records for a
+        // service) before any words come. After this update: it edits this editor.
+        let editor = cx.entity();
+        if crate::dictation::store(cx).is_some_and(|store| store.read(cx).is_into(&editor)) {
+            cx.defer(move |cx| {
+                crate::dictation::cancel_into(&editor, cx);
+            });
+            return;
+        }
         // Escape leaves a snippet's stops (and still does the rest below).
         self.snippet = None;
         if self.open_hunk.take().is_some() {
@@ -3987,6 +4116,13 @@ impl Editor {
 
         // Visible display rows, and the buffer lines they show.
         let display_rows = self.display_row_count(cx);
+        if self.mode == EditorMode::MultiLine && self.drawn_rows != display_rows {
+            // A field that grows with its text is sized by them: its view
+            // hears right after this frame (not while it's being drawn).
+            self.drawn_rows = display_rows;
+            let this = cx.entity();
+            cx.defer(move |cx| this.update(cx, |_, cx| cx.notify()));
+        }
         let mut first_drow = (self.scroll.y / line_height).floor() as usize;
         let mut visible_rows = (bounds.size.height / line_height).ceil() as usize + 1;
         if self.excerpt.is_some() {
@@ -4211,6 +4347,12 @@ impl Editor {
                 cuts.push(col_of(link.start));
                 cuts.push(col_of(link.end));
             }
+            // Text being composed (an input method's, words being dictated).
+            let marked = self.marked_range.clone().filter(|m| m.start < part_end && m.end > part_start);
+            if let Some(m) = &marked {
+                cuts.push(col_of(m.start));
+                cuts.push(col_of(m.end));
+            }
             let todos = match &todo_regex {
                 Some(regex) => todo_ranges(regex, &highlights[hl_ix..], part_start..part_end, block_close, self.doc.read(cx).rope()),
                 None => Vec::new(),
@@ -4250,7 +4392,11 @@ impl Editor {
                 }
                 // ⌘/Ctrl-hover link: a plain underline, like the terminal's links.
                 let linked = self.lsp.link.as_ref().is_some_and(|l| l.start <= abs && abs < l.end);
-                let underline = if linked {
+                let composing = marked.as_ref().is_some_and(|m| m.start <= abs && abs < m.end);
+                let underline = if composing {
+                    // Composed text is underlined until it's committed, as macOS shows it.
+                    Some(UnderlineStyle { thickness: px(1.), color: Some(theme.text_dim.into()), wavy: false })
+                } else if linked {
                     Some(UnderlineStyle { thickness: px(1.), color: Some(theme.accent.into()), wavy: false })
                 } else if let Some(sev) = severity {
                     Some(UnderlineStyle { thickness: px(1.), color: Some(severity_color(&theme, sev)), wavy: true })
@@ -4264,6 +4410,10 @@ impl Editor {
                 }
                 if faded {
                     color.a *= UNNECESSARY_OPACITY;
+                }
+                // Dictated words not final yet are dimmed (they may still change).
+                if composing && self.dictating {
+                    color = theme.text_muted.into();
                 }
                 runs.push(TextRun {
                     len,
@@ -6355,6 +6505,12 @@ impl Focusable for Editor {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A restored tab whose file is being read: its place, empty, rather
+        // than an empty file's line 1 and caret for a moment.
+        if matches!(self.mode, EditorMode::Full) && !self.is_loaded() {
+            let background = Theme::get(cx).background;
+            return div().id("editor").key_context("Editor").track_focus(&self.focus_handle).size_full().bg(background).into_any_element();
+        }
         if self.blur_subscription.is_none() {
             self.blur_subscription = Some(cx.on_blur(&self.focus_handle.clone(), window, |e, _, cx| e.focus_lost(cx)));
         }
@@ -6444,6 +6600,7 @@ impl Render for Editor {
             .on_action(cx.listener(Self::add_cursor_above))
             .on_action(cx.listener(Self::add_cursor_below))
             .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(Self::dictate_into))
             .on_action(cx.listener(Self::show_character_palette))
             .on_action(cx.listener(Self::delete_line))
             .on_action(cx.listener(Self::extend_selection))
@@ -6516,6 +6673,7 @@ impl Render for Editor {
             .children(lsp_popovers)
             .children(color_picker)
             .children(preview_toggle)
+            .into_any_element()
     }
 }
 
@@ -8189,5 +8347,69 @@ mod frame_tests {
             start.elapsed()
         }));
         println!("300k lines, {} fold: keystroke max {fold_max:?}, mean {:?}", if fold { "one" } else { "no" }, fold_sum / 20);
+    }
+}
+
+#[cfg(test)]
+mod refused_edit_tests {
+    use gpui::{EntityInputHandler, TestAppContext};
+
+    use super::*;
+    use crate::syntax::Language;
+
+    /// A restored tab not read yet: an empty stand-in with the caret at 0.
+    fn stand_in(cx: &mut TestAppContext) -> Entity<Editor> {
+        let unloaded = Unloaded { cursor: 0, top_line: None, unsaved: None, folds: Vec::new(), encoding: None };
+        cx.new(|cx| Editor::new_unloaded(Some(std::path::PathBuf::from("/nowhere/a.rs")), unloaded, cx))
+    }
+
+    /// The text and carets, and the selected-character count the status bar
+    /// draws from them (it read past the text when the carets were).
+    fn state(editor: &Entity<Editor>, cx: &mut TestAppContext) -> (String, Vec<Selection>, usize) {
+        editor.read_with(cx, |e, cx| (e.text(cx), e.selections().to_vec(), e.selected_chars(cx)))
+    }
+
+    /// Edits a stand-in refuses leave its carets where they were, by every
+    /// way an editor edits: typing, replacing ranges, line commands.
+    #[gpui::test]
+    fn a_stand_in_keeps_its_carets_through_refused_edits(cx: &mut TestAppContext) {
+        let editor = stand_in(cx);
+        let before = state(&editor, cx);
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                e.replace_text_in_range(None, "typed", window, cx);
+                e.replace_ranges(vec![(0..0, "replaced".into())], cx);
+                e.replace_text("whole\ntext\n", cx);
+                e.duplicate_line(&DuplicateLine, window, cx);
+                e.move_lines(false, cx);
+                e.toggle_line_comments(cx);
+            })
+        });
+        assert_eq!(state(&editor, cx), before);
+    }
+
+    /// The same for a read-only document (the Merge view's sides), with the
+    /// caret at the end of its text: moved for the text that didn't go in,
+    /// it was past the end.
+    #[gpui::test]
+    fn a_read_only_document_keeps_its_carets_through_refused_edits(cx: &mut TestAppContext) {
+        let editor = cx.new(|cx| Editor::new(Document::read_only("fn a() {}\nfn b() {}\n".into(), Language::Rust), cx));
+        editor.update(cx, |e, cx| e.set_selections(vec![Selection::cursor(20)], 0, cx));
+        let before = state(&editor, cx);
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                e.replace_text_in_range(None, "typed", window, cx);
+                e.replace_ranges(vec![(0..0, "replaced".into())], cx);
+                e.duplicate_line(&DuplicateLine, window, cx);
+                e.toggle_line_comments(cx);
+            })
+        });
+        assert_eq!(state(&editor, cx), before);
+        editor.update(cx, |e, cx| e.set_selections(vec![Selection::cursor(0)], 0, cx));
+        let before = state(&editor, cx);
+        editor.update(cx, |e, cx| e.move_lines(false, cx));
+        assert_eq!(state(&editor, cx), before);
     }
 }

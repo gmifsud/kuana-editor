@@ -30,7 +30,13 @@ use crate::{
 #[derive(Deserialize, JsonSchema, Default, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Settings {
+    /// A theme by name, or `"System"`: the system's light or dark mode picks
+    /// `light_theme` or `dark_theme`.
     pub theme: Option<String>,
+    /// The theme in the system's light mode, with `"theme": "System"`.
+    pub light_theme: Option<String>,
+    /// The theme in the system's dark mode, with `"theme": "System"`.
+    pub dark_theme: Option<String>,
     /// The shortcuts Kuana starts from; `keymap.json` goes on top.
     pub base_keymap: Option<BaseKeymap>,
     /// When edited files are written to disk without an explicit save.
@@ -103,6 +109,9 @@ pub struct Settings {
     pub sidebar_dock: Option<SidebarDock>,
     /// What Open… does with a folder while a project is open.
     pub open_folder_in: Option<OpenFolderIn>,
+    /// A click in the file tree opens a preview tab, which the next click
+    /// replaces: `true` unless set.
+    pub preview_tabs: Option<bool>,
     /// The window's layout: islands and browser-like tabs, or plain areas
     /// between separator lines (`UiStyle`).
     pub ui_style: Option<UiStyle>,
@@ -140,6 +149,27 @@ pub struct Settings {
     /// Where ghost-text suggestions come from (none unless chosen): only the
     /// user's settings pick a service that's sent code, never a project's.
     pub edit_prediction_provider: Option<EditPredictionProvider>,
+    /// Claude Code in a terminal connects to the window (`claude_ide.rs`):
+    /// `true` unless set.
+    pub claude_code_integration: Option<bool>,
+    /// Gemini CLI in a terminal connects to the window (`gemini_ide.rs`):
+    /// `true` unless set.
+    pub gemini_cli_integration: Option<bool>,
+    /// A system notification when an agent session finishes or needs an
+    /// answer while its window isn't in front: `true` unless set.
+    pub agent_notifications: Option<bool>,
+    /// The computer stays awake while an agent session works: `true` unless
+    /// set.
+    pub agent_keep_awake: Option<bool>,
+    /// The size of an agent session's text: its messages, answers, steps
+    /// and composer (`agent_font_size()`).
+    pub agent_font_size: Option<f32>,
+    /// Dictation (`crate::dictation`): the language, and where speech
+    /// becomes text.
+    pub dictation: Option<crate::dictation::DictationSettings>,
+    /// Model providers for Kuana's AI features (`crate::ai`): which, the
+    /// model, other URLs. Only the user's settings, never a project's.
+    pub ai: Option<crate::ai::AiSettings>,
     /// Words that make a comment a TODO item (the TODO list, the editor's
     /// highlight), in any case; `todo_patterns()` has the defaults.
     pub todo_patterns: Option<Vec<String>>,
@@ -219,16 +249,20 @@ pub enum EditPredictionProvider {
     None,
     /// GitHub Copilot, through its language server.
     Copilot,
+    /// The model chosen in Settings → AI (`ai.completion_model`, else
+    /// `ai.model`), asked directly (`editor/prediction.rs`).
+    Ai,
 }
 
 impl EditPredictionProvider {
-    pub const ALL: [EditPredictionProvider; 2] = [EditPredictionProvider::None, EditPredictionProvider::Copilot];
+    pub const ALL: [EditPredictionProvider; 3] = [EditPredictionProvider::None, EditPredictionProvider::Copilot, EditPredictionProvider::Ai];
 
     /// The value in `settings.json`.
     pub fn key(self) -> &'static str {
         match self {
             EditPredictionProvider::None => "none",
             EditPredictionProvider::Copilot => "copilot",
+            EditPredictionProvider::Ai => "ai",
         }
     }
 
@@ -236,6 +270,7 @@ impl EditPredictionProvider {
         match self {
             EditPredictionProvider::None => "Off",
             EditPredictionProvider::Copilot => "GitHub Copilot",
+            EditPredictionProvider::Ai => "Your AI model",
         }
     }
 }
@@ -533,6 +568,10 @@ impl EditorSettings {
 pub const DEFAULT_MINIMAP_WIDTH: f32 = 100.;
 /// The narrowest and widest minimap.
 pub const MINIMAP_WIDTHS: (f32, f32) = (40., 240.);
+/// An agent session's text size unless set (`agent_font_size`), and the
+/// range it's held to.
+pub const DEFAULT_AGENT_FONT_SIZE: f32 = 15.;
+pub const AGENT_FONT_SIZES: std::ops::RangeInclusive<f32> = 11.0..=22.0;
 /// Zen mode's text column, in characters, unless set.
 pub const DEFAULT_ZEN_WIDTH: f32 = 100.;
 /// The narrowest and widest it may be set to.
@@ -540,6 +579,8 @@ pub const ZEN_WIDTHS: (f32, f32) = (40., 240.);
 
 const TOP_LEVEL_KEYS: &[&str] = &[
     "theme",
+    "light_theme",
+    "dark_theme",
     "base_keymap",
     "auto_save",
     "auto_save_delay",
@@ -568,6 +609,7 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "reduce_visual_effects",
     "sidebar_dock",
     "open_folder_in",
+    "preview_tabs",
     "ui_style",
     "project_avatar",
     "compact_activity_bar",
@@ -581,6 +623,13 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "zen_line_numbers",
     "zen_tabs",
     "edit_prediction_provider",
+    "claude_code_integration",
+    "gemini_cli_integration",
+    "agent_notifications",
+    "agent_keep_awake",
+    "agent_font_size",
+    "dictation",
+    "ai",
     "todo_patterns",
 ];
 
@@ -725,6 +774,23 @@ impl Settings {
         })
     }
 
+    /// Whether agent sessions notify (`agent_notifications`, on unless set).
+    pub fn agent_notifications(&self) -> bool {
+        self.agent_notifications.unwrap_or(true)
+    }
+
+    /// Whether working agent sessions keep the computer awake
+    /// (`agent_keep_awake`, on unless set).
+    pub fn agent_keep_awake(&self) -> bool {
+        self.agent_keep_awake.unwrap_or(true)
+    }
+
+    /// An agent session's text size, in points (`agent_font_size`, 15
+    /// unless set, as Claude's apps read; held to `AGENT_FONT_SIZES`).
+    pub fn agent_font_size(&self) -> f32 {
+        self.agent_font_size.unwrap_or(DEFAULT_AGENT_FONT_SIZE).clamp(*AGENT_FONT_SIZES.start(), *AGENT_FONT_SIZES.end())
+    }
+
     /// The minimap's width in pixels (100 unless set).
     pub fn minimap_width(&self) -> f32 {
         self.minimap_width.unwrap_or(DEFAULT_MINIMAP_WIDTH).clamp(MINIMAP_WIDTHS.0, MINIMAP_WIDTHS.1)
@@ -797,6 +863,12 @@ impl Settings {
     /// What Open… does with a folder while a project is open (ask unless set).
     pub fn open_folder_in(&self) -> OpenFolderIn {
         self.open_folder_in.unwrap_or_default()
+    }
+
+    /// Whether a click in the file tree opens a preview tab (`preview_tabs`,
+    /// on unless set).
+    pub fn preview_tabs(&self) -> bool {
+        self.preview_tabs.unwrap_or(true)
     }
 
     /// Writes what Open… does; the default (ask) removes the key.
@@ -890,6 +962,8 @@ impl Settings {
     pub fn is_set(&self, key: &str) -> bool {
         match key {
             "theme" => self.theme.is_some(),
+            "light_theme" => self.light_theme.is_some(),
+            "dark_theme" => self.dark_theme.is_some(),
             "base_keymap" => self.base_keymap.is_some(),
             "auto_save" => self.auto_save.is_some(),
             "auto_save_delay" => self.auto_save_delay.is_some(),
@@ -916,6 +990,13 @@ impl Settings {
             "syntax_errors" => self.editor.syntax_errors.is_some(),
             "edit_predictions" => self.editor.edit_predictions.is_some(),
             "edit_prediction_provider" => self.edit_prediction_provider.is_some(),
+            "claude_code_integration" => self.claude_code_integration.is_some(),
+            "gemini_cli_integration" => self.gemini_cli_integration.is_some(),
+            "agent_notifications" => self.agent_notifications.is_some(),
+            "agent_keep_awake" => self.agent_keep_awake.is_some(),
+            "agent_font_size" => self.agent_font_size.is_some(),
+            "dictation" => self.dictation.is_some(),
+            "ai" => self.ai.is_some(),
             "minimap_width" => self.minimap_width.is_some(),
             "zen_full_screen" => self.zen_full_screen.is_some(),
             "zen_width" => self.zen_width.is_some(),
@@ -927,6 +1008,7 @@ impl Settings {
             "visual_effects" => self.visual_effects.is_some() || self.reduce_visual_effects.is_some(),
             "sidebar_dock" => self.sidebar_dock.is_some(),
             "open_folder_in" => self.open_folder_in.is_some(),
+            "preview_tabs" => self.preview_tabs.is_some(),
             "ui_style" => self.ui_style.is_some(),
             "project_avatar" => self.project_avatar.is_some(),
             "compact_activity_bar" => self.compact_activity_bar.is_some(),
@@ -1187,7 +1269,8 @@ pub fn reload_if_changed(cx: &mut App) -> Vec<String> {
         problems.extend(invalid);
         if let Some(settings) = settings {
             problems.extend(unknown_key_problems());
-            let theme_changed = settings.theme != Settings::get(cx).theme;
+            let old = Settings::get(cx);
+            let theme_changed = (&settings.theme, &settings.light_theme, &settings.dark_theme) != (&old.theme, &old.light_theme, &old.dark_theme);
             let icons_changed = settings.icon_theme != Settings::get(cx).icon_theme;
             let trust_all = settings.trust_all_projects == Some(true);
             if trust_all != (Settings::get(cx).trust_all_projects == Some(true)) {
@@ -1202,22 +1285,16 @@ pub fn reload_if_changed(cx: &mut App) -> Vec<String> {
             if icons_changed {
                 crate::extensions::apply_icon_theme(cx);
             }
-            // No theme set (any more) means the default one.
-            if theme_changed {
-                let name = settings.theme.as_deref().unwrap_or(theme::DEFAULT_THEME);
-                if !theme::apply_theme(name, cx) {
-                    problems.push(format!("settings.json: there's no theme named \"{name}\""));
-                }
+            // No theme set (any more) means the default one; "System", the one
+            // for the system's mode now.
+            if theme_changed && !theme::apply_wanted(cx) {
+                problems.push(theme::missing_theme(&theme::wanted(&settings, theme::system_appearance(cx))));
             }
             theme::apply_fonts(cx);
         }
     }
-    // A project settings file changed: setting the same global again tells
-    // its observers, which re-apply settings everywhere.
-    if crate::project_settings::refresh() && settings_time == old_settings {
-        let settings = Settings::get(cx).clone();
-        cx.set_global(settings);
-    }
+    // Project settings files are checked in the background (each is a
+    // request to the host on a remote project): `Workspace::check_config`.
     problems.extend(crate::project_settings::take_problems());
     // A different base keymap needs the bindings rebuilt too.
     let installed = cx.try_global::<keymap::Installed>().map(|i| i.0);
@@ -1256,6 +1333,9 @@ pub const SETTINGS_TEMPLATE: &str = r#"// Kuana settings. Changes apply when you
 // .kuana/settings.json (Open Project Settings), which go over these there.
 {
   // "theme": "Ember",
+  // With "theme": "System", the theme follows the system's light or dark mode:
+  // "light_theme": "Clay Light",
+  // "dark_theme": "Ember",
 
   // The shortcuts to start from: "JetBrains", "VSCode", "SublimeText" or "Zed".
   // keymap.json goes on top.
@@ -1318,12 +1398,40 @@ pub const SETTINGS_TEMPLATE: &str = r#"// Kuana settings. Changes apply when you
   // and the editor's highlight.
   // "todo_patterns": ["TODO", "FIXME", "HACK", "XXX"],
 
-  // Ghost-text suggestions after the caret, accepted with Tab: "none" or
-  // "copilot" (GitHub Copilot; sign in from the status bar). Code goes to
-  // the provider only when this is set; "edit_predictions": false turns
-  // them off per language or project.
+  // Ghost-text suggestions after the caret, accepted with Tab: "none",
+  // "copilot" (GitHub Copilot; sign in from the status bar) or "ai" (the
+  // model chosen under "ai": its "completion_model", else its "model"). Code
+  // goes to the provider only when this is set; "edit_predictions": false
+  // turns them off per language or project.
   // "edit_prediction_provider": "none",
   // "edit_predictions": true,
+  // Claude Code running in a terminal sees the selection here, reads the
+  // problems Kuana shows and proposes edits as diffs (its /ide command).
+  // "claude_code_integration": true,
+  // Gemini CLI running in a terminal knows which files are open here and
+  // what's selected, and proposes edits as diffs (its /ide enable command).
+  // "gemini_cli_integration": true,
+  // Agent sessions: a system notification when one finishes or needs your
+  // answer while you're elsewhere, and the computer kept awake while one works.
+  // "agent_notifications": true,
+  // "agent_keep_awake": true,
+  // The size of an agent session's text: messages, answers, steps, composer.
+  // "agent_font_size": 15,
+  // Dictation (the mic in an agent's composer, Edit → Dictate): the language
+  // spoken (the system's unless set), and where speech becomes text: "system"
+  // (the computer's own recognition, macOS and Windows) or "service" (a
+  // transcription service, Linux's only: an AI provider that transcribes,
+  // "openai", "groq" or "custom" for a Whisper server, with its model).
+  // "dictation": { "language": "en-US", "engine": "system", "provider": "openai", "model": "gpt-4o-mini-transcribe" },
+
+  // AI: the model provider Kuana's agent, inline assist and commit messages
+  // use. Nothing is sent anywhere until a provider is chosen; keys live in the
+  // system keychain (Settings → AI), or come from the provider's environment
+  // variable (ANTHROPIC_API_KEY, OPENAI_API_KEY…).
+  // "ai": { "provider": "anthropic", "model": "claude-opus-5-5", "effort": "medium",
+  //         "providers": { "ollama": { "url": "http://localhost:11434/v1" } },
+  //         // MCP servers every agent session gets (their tools):
+  //         "mcp_servers": { "github": { "command": "github-mcp-server", "args": ["stdio"], "env": {} } } },
 
   // File icons from an extension's icon theme (Zed's format), by name.
   // "icon_theme": "Soft Charmed Icons",
@@ -1338,6 +1446,10 @@ pub const SETTINGS_TEMPLATE: &str = r#"// Kuana settings. Changes apply when you
   // window, a new window, or add it to the project), "new_window",
   // "this_window" or "add_to_project".
   // "open_folder_in": "ask",
+  // A click in the file tree opens the file in a preview tab (its name in
+  // italics), which the next click replaces; a double click, an edit or a
+  // double click on the tab keeps it open.
+  // "preview_tabs": true,
   // The window's layout: "modern" (rounded islands with gaps between them,
   // browser-like tabs) or "classic" (square areas separated by lines,
   // rectangular tabs).

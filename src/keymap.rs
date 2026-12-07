@@ -13,6 +13,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
+    agents::view::{AcceptSuggestion, SendMessage, StopAgent},
+    diff_view::{AcceptProposal, RejectProposal},
     about::About,
     editor::*,
     picker::ActionEntry,
@@ -29,8 +31,8 @@ use crate::{
         DebugConfiguration, Resume, PauseProgram, StepOver, StepInto, StepOut, ToggleDebugPanel, AttachToProcess, AddConditionalBreakpoint,
         AddLogpoint, OpenExtensions, ReloadExtensions, ProjectTrust, UndoFileChange, RedoFileChange, OpenProjectSettings,
         ToggleResults, NextResult, PreviousResult, RerunFailedTests, ShowLocalHistory,
-        ToggleAutoSave, ToggleSidebar, ToggleSidebarPosition, ToggleSecondSidebar, ToggleClassicLayout, ToggleToolsInTitleBar, ToggleCompactActivityBar, ToggleZenMode, ImportSettings, CheckForUpdates, WelcomeSetup, GoToSymbol, SplitTerminal, RenameTerminal, SelectOpenedFile, InstallShellCommand,
-        ToggleDatabase, NewDatabaseConnection, ToggleDatabaseResults, RunSqlStatement, RunSqlScript, NewSqlScript,
+        ToggleAutoSave, ToggleSidebar, ToggleSidebarPosition, ToggleSecondSidebar, ToggleClassicLayout, ToggleToolsInTitleBar, ToggleCompactActivityBar, ToggleZenMode, AddToClaudeContext, ImportSettings, CheckForUpdates, WelcomeSetup, GoToSymbol, SplitTerminal, RenameTerminal, SelectOpenedFile, InstallShellCommand,
+        ToggleDatabase, NewDatabaseConnection, ToggleDatabaseResults, ToggleAgents, NewAgentSession, AskAgent, FixWithAgent, ExplainWithAgent, InlineAssist, WriteCommitMessage, RunSqlStatement, RunSqlScript, NewSqlScript,
         ToggleBookmark, ToggleBookmarkWithMnemonic, EditBookmarkDescription, ShowBookmarks, NextBookmark, PreviousBookmark, GoToBookmark, ShowTodo, ShowTestExplorer,
         OpenResultsInEditor, ProblemsInEditor, CompareWithClipboard, CompareWithFile, CompareWithBranch, NewScratchFile, ShowScratches,
     },
@@ -57,7 +59,26 @@ pub fn bindings(base: BaseKeymap) -> Vec<KeyBinding> {
     // so between the two the later one wins: a keymap's global ⌘T would beat
     // the terminal's own. Context bindings go last so they win where they apply.
     let (global, contextual): (Vec<KeyBinding>, Vec<KeyBinding>) = b.into_iter().partition(|b| b.predicate().is_none());
-    global.into_iter().chain(contextual).collect()
+    global.into_iter().chain(contextual).chain(composer()).collect()
+}
+
+/// An agent session's composer: Enter sends, Shift+Enter breaks the line,
+/// Escape stops a running turn. Last of all: the editor's own Enter and
+/// Escape match at the same depth, and of those the later binding wins.
+fn composer() -> Vec<KeyBinding> {
+    let composer = Some("AgentComposer > Editor");
+    vec![
+        KeyBinding::new("enter", SendMessage, composer),
+        KeyBinding::new("secondary-enter", SendMessage, composer),
+        KeyBinding::new("shift-enter", Newline, composer),
+        KeyBinding::new("escape", StopAgent, composer),
+        KeyBinding::new("tab", AcceptSuggestion, composer),
+        // Dictation, as VS Code's (⌥⌘V / Ctrl+Alt+V); here over the editor's
+        // Extract Variable, which a prompt has no use for.
+        KeyBinding::new("secondary-alt-v", crate::dictation::Dictate, composer),
+        // Text selected in a session's transcript.
+        KeyBinding::new("secondary-c", Copy, Some("AgentTranscript")),
+    ]
 }
 
 /// How `base` binds `action` out of the box (its first binding that works in
@@ -112,6 +133,8 @@ fn common(mac: bool) -> Vec<KeyBinding> {
         KeyBinding::new("down", MoveDown, Some("PushDialog")),
         // The diff viewer: F7 / ⇧F7 step through changes (JetBrains and VS Code).
         KeyBinding::new("f7", NextChange, Some("DiffView")),
+        KeyBinding::new("secondary-enter", AcceptProposal, Some("DiffView")),
+        KeyBinding::new("secondary-backspace", RejectProposal, Some("DiffView")),
         KeyBinding::new("shift-f7", PreviousChange, Some("DiffView")),
         KeyBinding::new("ctrl-alt-shift-down", NextChange, Some("DiffView")),
         KeyBinding::new("ctrl-alt-shift-up", PreviousChange, Some("DiffView")),
@@ -191,6 +214,23 @@ fn common(mac: bool) -> Vec<KeyBinding> {
         KeyBinding::new("secondary-shift-z", Redo, e),
         KeyBinding::new("secondary-/", ToggleComment, e),
     ];
+    // Agent sessions (`workspace/agents.rs`), the same in every keymap.
+    if mac {
+        b.extend([
+            KeyBinding::new("cmd-alt-a", ToggleAgents, None),
+            KeyBinding::new("cmd-alt-n", NewAgentSession, None),
+            KeyBinding::new("cmd-alt-i", AskAgent, None),
+            KeyBinding::new("ctrl-enter", InlineAssist, Some("Editor")),
+        ]);
+    } else {
+        b.extend([
+            // Alt+Shift: free in every keymap, and no AltGr (Ctrl+Alt) letters.
+            KeyBinding::new("alt-shift-y", ToggleAgents, None),
+            KeyBinding::new("alt-shift-n", NewAgentSession, None),
+            KeyBinding::new("alt-shift-k", AskAgent, None),
+            KeyBinding::new("alt-shift-i", InlineAssist, Some("Editor")),
+        ]);
+    }
     if mac {
         b.extend([
             KeyBinding::new("cmd-g", FindNext, None),
@@ -318,6 +358,8 @@ fn jetbrains(mac: bool) -> Vec<KeyBinding> {
     ];
     if mac {
         b.extend([
+            // As Claude Code's own VS Code and JetBrains plugins.
+            KeyBinding::new("cmd-alt-k", AddToClaudeContext, e),
             // Bookmarks; Find Next is ⌘G.
             KeyBinding::new("f3", ToggleBookmark, None),
             KeyBinding::new("alt-f3", ToggleBookmarkWithMnemonic, None),
@@ -362,6 +404,7 @@ fn jetbrains(mac: bool) -> Vec<KeyBinding> {
         ]);
     } else {
         b.extend([
+            KeyBinding::new("ctrl-alt-k", AddToClaudeContext, e),
             KeyBinding::new("ctrl-alt-shift-insert", NewScratchFile, None),
             KeyBinding::new("f3", FindNext, None),
             KeyBinding::new("f11", ToggleBookmark, None),
@@ -595,6 +638,8 @@ fn sublime_text(mac: bool) -> Vec<KeyBinding> {
     ];
     if mac {
         b.extend([
+            // As Claude Code's own VS Code and JetBrains plugins.
+            KeyBinding::new("cmd-alt-k", AddToClaudeContext, e),
             KeyBinding::new("cmd-t", GoToFile, None),
             KeyBinding::new("cmd-alt-f", Replace, None),
             KeyBinding::new("cmd-alt-right", NextTab, None),
@@ -617,6 +662,7 @@ fn sublime_text(mac: bool) -> Vec<KeyBinding> {
         ]);
     } else {
         b.extend([
+            KeyBinding::new("ctrl-alt-k", AddToClaudeContext, e),
             KeyBinding::new("ctrl-h", Replace, None),
             KeyBinding::new("ctrl-w", CloseTab, None),
             KeyBinding::new("ctrl-pagedown", NextTab, None),
@@ -914,6 +960,7 @@ pub fn action_entries() -> Vec<ActionEntry> {
         a("Toggle Tools in Title Bar", ToggleToolsInTitleBar),
         a("Toggle Compact Activity Bar", ToggleCompactActivityBar),
         a("Toggle Zen Mode", ToggleZenMode),
+        a("Add to Claude Context", AddToClaudeContext),
         a("Import Settings from VS Code or JetBrains…", ImportSettings),
         a("Toggle Problems", ToggleProblems),
         a("Toggle Find Panel", ToggleResults),
@@ -957,6 +1004,14 @@ pub fn action_entries() -> Vec<ActionEntry> {
         a("Commit…", ShowCommit),
         a("Toggle Commit Panel", ToggleCommit),
         a("Database", ToggleDatabase),
+        a("Agents", ToggleAgents),
+        a("New Agent Session", NewAgentSession),
+        a("Ask Agent", AskAgent),
+        a("Fix with Agent", FixWithAgent),
+        a("Explain with Agent", ExplainWithAgent),
+        a("Inline Assist", InlineAssist),
+        a("Dictate", crate::dictation::Dictate),
+        a("Write Commit Message with AI", WriteCommitMessage),
         a("New Database Connection…", NewDatabaseConnection),
         a("Toggle Database Results", ToggleDatabaseResults),
         a("Run SQL Statement", RunSqlStatement),
@@ -1403,6 +1458,9 @@ mod tests {
             assert_eq!(resolve(base, "cmd-w", &["Workspace", "Terminal"]), Some("workspace::CloseTerminal"), "{base:?}");
         }
         assert_eq!(resolve(BaseKeymap::JetBrains, "cmd-t", &["Workspace", "Editor"]), Some("workspace::GitPull"));
+        // A proposed change's tab takes ⌘↩ / ⌘⌫ (Ctrl elsewhere).
+        assert_eq!(resolve(BaseKeymap::JetBrains, "cmd-enter", &["Workspace", "DiffView"]), Some("diff::AcceptProposal"));
+        assert_eq!(resolve(BaseKeymap::VSCode, "cmd-backspace", &["Workspace", "DiffView"]), Some("diff::RejectProposal"));
         // JetBrains' F7: Next Change in a diff, Step Into elsewhere.
         assert_eq!(resolve(BaseKeymap::JetBrains, "f7", &["Workspace", "DiffView"]), Some("editor::NextChange"));
         assert_eq!(resolve(BaseKeymap::JetBrains, "f7", &["Workspace", "Editor"]), Some("workspace::StepInto"));
@@ -1443,6 +1501,41 @@ mod tests {
             }
             assert_eq!(resolve(base, "left", &["Workspace", "FileTree"]), Some("editor::MoveLeft"), "{base:?}");
             assert_eq!(resolve(base, "right", &["Workspace", "FileTree"]), Some("editor::MoveRight"), "{base:?}");
+        }
+    }
+
+    #[test]
+    fn the_agent_composer_sends_on_enter() {
+        let at = ["Workspace", "AgentComposer", "Editor"];
+        for base in BaseKeymap::ALL {
+            assert_eq!(resolve(base, "enter", &at), Some("agents::SendMessage"), "{base:?}");
+            assert_eq!(resolve(base, "shift-enter", &at), Some("editor::Newline"), "{base:?}");
+            assert_eq!(resolve(base, "escape", &at), Some("agents::StopAgent"), "{base:?}");
+            // Other editors keep theirs.
+            assert_eq!(resolve(base, "enter", &["Workspace", "Editor"]), Some("editor::Newline"), "{base:?}");
+        }
+    }
+
+    /// The agents' shortcuts off macOS are used by nothing else in any keymap
+    /// (`secondary` there is Ctrl).
+    #[test]
+    fn agent_keys_are_free_off_macos() {
+        let ours = ["workspace::ToggleAgents", "workspace::NewAgentSession", "workspace::AskAgent", "workspace::InlineAssist"];
+        for base in BaseKeymap::ALL {
+            let all = layers(base, false);
+            let key_of = |b: &KeyBinding| {
+                let k = &b.keystrokes()[0];
+                let mut m = *k.modifiers();
+                if m.platform {
+                    m.platform = false;
+                    m.control = true;
+                }
+                (m, k.key().to_string())
+            };
+            for agent in all.iter().filter(|b| ours.contains(&b.action().name())) {
+                let clash: Vec<&str> = all.iter().filter(|b| !ours.contains(&b.action().name()) && b.keystrokes().len() == 1 && key_of(b) == key_of(agent)).map(|b| b.action().name()).collect();
+                assert!(clash.is_empty(), "{base:?}: {} shares its key with {clash:?}", agent.action().name());
+            }
         }
     }
 

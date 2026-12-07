@@ -258,6 +258,24 @@ pub enum RunState {
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
 
+/// What a terminal tab is running (`TerminalView::running_process`).
+pub enum Running {
+    Known(Option<String>),
+    /// A remote shell: its host knows. Asking blocks (a request that waits
+    /// up to the connection's timeout), so it's asked off the UI thread.
+    Ask(Arc<kuana_core::remote::RemoteHost>, u64),
+}
+
+impl Running {
+    /// The answer; blocking for a remote shell.
+    pub fn answer(self) -> Option<String> {
+        match self {
+            Running::Known(process) => process,
+            Running::Ask(host, id) => host.pty_foreground(id),
+        }
+    }
+}
+
 impl TerminalView {
     /// Starts a shell in `cwd`, or with `run`, a command in the user's shell
     /// that stays on screen with its exit code when done. The tab is there
@@ -415,15 +433,16 @@ impl TerminalView {
 
     /// What closing the tab would end: a Run tab's program until it exits,
     /// else the command the shell is running (the pty's foreground process
-    /// group isn't the shell's own), by name. None at the shell's prompt.
-    pub fn running_process(&self) -> Option<String> {
+    /// group isn't the shell's own), by name; nothing at the shell's prompt.
+    /// A remote shell's is a question for its host (`Running::Ask`).
+    pub fn running_process(&self) -> Running {
         if let Some((target, state)) = &self.run {
-            return (*state == RunState::Running).then(|| target.name.clone());
+            return Running::Known((*state == RunState::Running).then(|| target.name.clone()));
         }
         if let Some((host, id)) = &self.remote {
-            return host.pty_foreground(*id);
+            return Running::Ask(host.clone(), *id);
         }
-        self.process.as_ref()?.foreground_command()
+        Running::Known(self.process.as_ref().and_then(ShellProcess::foreground_command))
     }
 
     /// The folder the shell is in now (after any `cd`; said by the shell with
@@ -1527,6 +1546,12 @@ fn start_pty(
     env.insert("TERM".to_string(), "xterm-256color".to_string());
     env.insert("COLORTERM".to_string(), "truecolor".to_string());
     env.insert("TERM_PROGRAM".to_string(), "Kuana".to_string());
+    // Claude Code (`/ide`) and Gemini CLI (`/ide enable`): the shell's
+    // `claude` or `gemini` connects to the window whose project holds the
+    // folder (a remote project's `claude` through the port its host listens
+    // on; Gemini CLI's routes are local folders only).
+    env.extend(crate::claude_ide::terminal_env(cwd));
+    env.extend(crate::gemini_ide::terminal_env(cwd));
     // Shell integration: Kuana's script for zsh, bash and fish; marks from
     // any shell that makes them itself are read too.
     let mut shell = shell;

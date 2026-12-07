@@ -192,6 +192,9 @@ impl Workspace {
         self.watcher = None;
         self.watch_task = None;
         self.folders = None;
+        self.stop_agents();
+        self.close_agent_sessions(cx);
+        self.sync_agents_view(cx);
         // Extensions' views for the project go, and their code hears it closed.
         self.refresh_extension_views(cx);
         self.show_sidebar = false;
@@ -275,10 +278,17 @@ impl Workspace {
     /// Saves a tab, in the background: its text is taken now and written
     /// off the UI thread (see `Editor::save_in_background`).
     pub(super) fn save_editor(&mut self, editor: &Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_editor_task(editor, window, cx).detach();
+    }
+
+    /// `save_editor`, for a caller that waits for the file to be written:
+    /// the task ends with the save's outcome (a failure is shown either way).
+    pub(super) fn save_editor_task(&mut self, editor: &Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) -> Task<Result<(), String>> {
         let (id, path) = (editor.entity_id(), editor.read(cx).doc.read(cx).path.clone());
         let saving = editor.update(cx, |e, cx| e.save_in_background(cx));
         cx.spawn_in(window, async move |ws, cx| {
             let saved = saving.await;
+            let outcome = saved.as_ref().map(|_| ()).map_err(|err| err.to_string());
             ws.update_in(cx, |ws, window, cx| {
                 match saved {
                     Ok(()) => {
@@ -299,18 +309,43 @@ impl Workspace {
                 ws.files_written(path, cx);
             })
             .ok();
+            outcome
         })
-        .detach();
     }
 }
 
 impl Workspace {
     // ---- Settings and keymap files -----------------------------------------------------
 
-    /// Applies settings.json / keymap.json if they changed, reporting problems.
+    /// Applies settings.json / keymap.json if they changed, reporting
+    /// problems; then the project's settings files, in the background, since
+    /// on a remote project each folder's is a request to the host.
     pub(super) fn check_config(&mut self, cx: &mut Context<Self>) {
         let problems = settings::reload_if_changed(cx);
         self.report_config_problems(problems, cx);
+        let folders = self.folders.as_ref().map(|p| p.folders().to_vec()).unwrap_or_default();
+        let job = cx.background_executor().spawn(async move {
+            // A folder not read yet (a project just opened or added) is read
+            // here, so its file's problems show.
+            for folder in &folders {
+                crate::project_settings::layers(folder);
+            }
+            crate::project_settings::refresh()
+        });
+        cx.spawn(async move |ws, cx| {
+            let changed = job.await;
+            ws.update(cx, |ws, cx| {
+                // Setting the same global again tells its observers, which
+                // re-apply settings everywhere.
+                if changed {
+                    let settings = Settings::get(cx).clone();
+                    cx.set_global(settings);
+                }
+                ws.report_config_problems(crate::project_settings::take_problems(), cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(super) fn report_config_problems(&mut self, problems: Vec<String>, cx: &mut Context<Self>) {

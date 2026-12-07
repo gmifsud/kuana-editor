@@ -13,7 +13,7 @@ use std::{
 
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla, IntoElement, ListAlignment,
-    ListOffset, ListState, Pixels, Render, Rgba, SharedString, StyledText, Subscription, Task, Window, canvas, div, list,
+    ListOffset, ListState, Pixels, Render, Rgba, SharedString, StyledText, Subscription, Task, Window, actions, canvas, div, list,
     pattern_slash, prelude::*, px,
 };
 use ropey::Rope;
@@ -59,6 +59,16 @@ fn fits_side_by_side(width: Pixels) -> bool {
     width == px(0.) || width >= px(SIDE_BY_SIDE_MIN_WIDTH)
 }
 
+actions!(
+    diff,
+    [
+        /// Accept in a proposed change's tab (an agent's, Inline Assist's).
+        AcceptProposal,
+        /// Reject (or Stop, while it's written) in a proposed change's tab.
+        RejectProposal,
+    ]
+);
+
 pub enum DiffViewEvent {
     /// Nothing left to show (a working tree change staged or discarded): its tab closes.
     Close,
@@ -66,6 +76,8 @@ pub enum DiffViewEvent {
     Run(GitOp),
     /// Put this text (a Local History version) back in the file.
     Restore { path: PathBuf, text: Arc<str> },
+    /// The user accepted or rejected the proposed change (`DiffSource::Proposed`).
+    Proposal { accepted: bool },
     /// The user switched between side by side and unified.
     Layout { side_by_side: bool },
 }
@@ -84,6 +96,11 @@ pub enum DiffSource {
     /// Something else → the file as it is (the open document's text): the
     /// clipboard, another file, the file at a branch or revision.
     Compare { path: PathBuf, with: Compared },
+    /// The file as it is (the open document's text) → a change a terminal
+    /// agent proposed (`workspace/agent_ide.rs`), kept or dropped with
+    /// Accept / Reject. `tab_name` is the agent's name for it; `new_file`:
+    /// the file doesn't exist yet.
+    Proposed { agent: crate::agent_ide::Agent, path: PathBuf, tab_name: String, text: Arc<str>, new_file: bool },
 }
 
 /// What a file is compared with (`DiffSource::Compare`), the "before" side.
@@ -137,16 +154,18 @@ impl DiffSource {
             (DiffSource::Commit { sha: a, file: f, .. }, DiffSource::Commit { sha: b, file: g, .. }) => a == b && f.rel == g.rel,
             (DiffSource::History { path: a, .. }, DiffSource::History { path: b, .. }) => a == b,
             (DiffSource::Compare { path: a, with: x }, DiffSource::Compare { path: b, with: y }) => a == b && x.same(y),
+            (DiffSource::Proposed { agent: x, tab_name: a, .. }, DiffSource::Proposed { agent: y, tab_name: b, .. }) => x == y && a == b,
             _ => false,
         }
     }
 
-    /// The file whose open document is the "after" side: the working tree
-    /// file of an unstaged change or a Local History version.
+    /// The file whose open document is one side, followed as it's edited:
+    /// the "after" side of an unstaged change or a Local History version, the
+    /// "before" side of a proposed change.
     pub fn live_file(&self) -> Option<&Path> {
         match self {
             DiffSource::Working { file, staged: false } => Some(&file.path),
-            DiffSource::History { path, .. } | DiffSource::Compare { path, .. } => Some(path),
+            DiffSource::History { path, .. } | DiffSource::Compare { path, .. } | DiffSource::Proposed { path, .. } => Some(path),
             _ => None,
         }
     }
@@ -202,6 +221,9 @@ pub struct DiffView {
     loading: Option<Task<()>>,
     /// The pause after an edit of `document` before the diff follows it.
     follow: Option<Task<()>>,
+    /// A proposed change still being written (Inline Assist streaming):
+    /// Accept waits for it.
+    writing: bool,
 }
 
 impl EventEmitter<DiffViewEvent> for DiffView {}
@@ -224,6 +246,7 @@ impl DiffView {
             seen_version: 0,
             loading: None,
             follow: None,
+            writing: false,
         };
         view.set_document(document, cx);
         view.reload(cx);
@@ -240,6 +263,18 @@ impl DiffView {
 
     pub fn source(&self) -> &DiffSource {
         &self.source
+    }
+
+    /// A proposed change's text as it's written; `writing` until the end.
+    pub fn set_proposed(&mut self, new_text: Arc<str>, writing: bool, cx: &mut Context<Self>) {
+        if let DiffSource::Proposed { text, .. } = &mut self.source {
+            if *text != new_text {
+                *text = new_text;
+                self.reload(cx);
+            }
+            self.writing = writing;
+            cx.notify();
+        }
     }
 
     /// Shows another diff in this view (a Local History version of the same file).
@@ -318,6 +353,10 @@ impl DiffView {
                             let read = || crate::fs::read(path).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
                             (with.text(&repo), buffer.clone().or_else(read).unwrap_or_default(), path.clone())
                         }
+                        DiffSource::Proposed { path, text, .. } => {
+                            let read = || crate::fs::read(path).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+                            (buffer.clone().or_else(read).unwrap_or_default(), text.to_string(), path.clone())
+                        }
                     };
                     if git::is_binary(&base) || git::is_binary(&current) {
                         return Loaded {
@@ -374,7 +413,7 @@ impl DiffView {
         match &self.source {
             DiffSource::Working { file, staged: false, .. } => vec![&file.path],
             DiffSource::Compare { path, with: Compared::File(other) } => vec![path, other],
-            DiffSource::Compare { path, .. } => vec![path],
+            DiffSource::Compare { path, .. } | DiffSource::Proposed { path, .. } => vec![path],
             _ => Vec::new(),
         }
     }
@@ -394,6 +433,10 @@ impl DiffView {
             DiffSource::History { path, .. } | DiffSource::Compare { path, .. } => {
                 let rel = path.strip_prefix(&self.repo).unwrap_or(path).to_string_lossy().replace('\\', "/");
                 (path.clone(), rel, Change::Modified)
+            }
+            DiffSource::Proposed { path, new_file, .. } => {
+                let rel = path.strip_prefix(&self.repo).unwrap_or(path).to_string_lossy().replace('\\', "/");
+                (path.clone(), rel, if *new_file { Change::Added } else { Change::Modified })
             }
         }
     }
@@ -473,7 +516,7 @@ fn load_images(repo: &Path, source: &DiffSource) -> Option<ImageSides> {
             (file.path.clone(), before, crate::fs::read(&file.path).ok())
         }
         // Kept as text: no pictures.
-        DiffSource::History { .. } | DiffSource::Compare { .. } => return None,
+        DiffSource::History { .. } | DiffSource::Compare { .. } | DiffSource::Proposed { .. } => return None,
         DiffSource::Commit { sha, file, .. } => {
             let old_rel = file.old_rel.as_deref().unwrap_or(&file.rel);
             let before = (file.change != Change::Added).then(|| git::blob_bytes(repo, &format!("{sha}^:{old_rel}"))).flatten();
@@ -593,6 +636,30 @@ fn styled_line(text: &str, spans: Option<&Vec<(Range<usize>, Highlight)>>, empha
     StyledText::new(SharedString::from(text.to_string())).with_highlights(highlights.collect::<Vec<_>>())
 }
 
+/// How fast an element gives way, against its neighbors', when a row is
+/// too narrow (CSS's `flex-shrink`; 1 by default).
+fn shrink_factor(mut el: gpui::Div, factor: f32) -> gpui::Div {
+    el.style().flex_shrink = Some(factor);
+    el
+}
+
+/// A file's name, then its folder, dim: one line, so cutting it from the
+/// end takes the folder before the name.
+fn file_title(rel: &str, theme: &Theme) -> StyledText {
+    let (folder, name) = match rel.rsplit_once(['/', '\\']) {
+        Some((folder, name)) => (Some(folder), name),
+        None => (None, rel),
+    };
+    let mut text = name.to_string();
+    let mut highlights = vec![(0..name.len(), HighlightStyle { font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() })];
+    if let Some(folder) = folder.filter(|f| !f.is_empty()) {
+        text.push_str("  ");
+        highlights.push((text.len()..text.len() + folder.len(), HighlightStyle { color: Some(theme.text_dim.into()), ..Default::default() }));
+        text.push_str(folder);
+    }
+    StyledText::new(SharedString::from(text)).with_highlights(highlights)
+}
+
 impl Focusable for DiffView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -633,6 +700,8 @@ impl Render for DiffView {
             DiffSource::Commit { sha, summary, .. } => format!("{} · {}", &sha[..sha.len().min(8)], summary),
             DiffSource::History { label, .. } => format!("Local History · {label}"),
             DiffSource::Compare { with, .. } => format!("Compared with {}", with.label(&self.repo)),
+            DiffSource::Proposed { agent, .. } if self.writing => format!("{} is writing…", agent.name()),
+            DiffSource::Proposed { agent, .. } => format!("Proposed by {}", agent.name()),
         };
         // Side by side / Unified switch.
         let segment = |id: &'static str, label: &'static str, on: bool| {
@@ -659,14 +728,13 @@ impl Render for DiffView {
             .border_b_1()
             .border_color(theme.border_subtle)
             .child(icon_el(Icon::GitCompare, px(15.), theme.text_muted.into()))
-            .child(file_icon)
-            // A long path (a file outside the project) gives way, so the
-            // buttons at the right stay on screen.
-            .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(rel.clone()))
+            .child(div().flex_shrink_0().child(file_icon))
+            // The name, then its folder, dim, cut with "…" from the end: in a
+            // narrow pane the badge gives way first, then the folder, then the
+            // name, so the buttons at the right stay on screen.
+            .child(shrink_factor(crate::ui::one_line(div().min_w_0()), 0.05).child(file_title(&rel, &theme)))
             .child(
-                div()
-                    .min_w_0()
-                    .truncate()
+                shrink_factor(crate::ui::one_line(div().min_w_0()), 8.)
                     .px_1p5()
                     .rounded(px(4.))
                     .bg(change_color(&theme, change).alpha(0.15))
@@ -687,7 +755,7 @@ impl Render for DiffView {
             .when_some(
                 match &self.source {
                     DiffSource::Working { file, staged, .. } => Some((file.clone(), *staged)),
-                    DiffSource::Commit { .. } | DiffSource::History { .. } | DiffSource::Compare { .. } => None,
+                    DiffSource::Commit { .. } | DiffSource::History { .. } | DiffSource::Compare { .. } | DiffSource::Proposed { .. } => None,
                 },
                 |el, (file, staged)| {
                     let rel = file.rel.clone();
@@ -716,6 +784,18 @@ impl Render for DiffView {
                     })))
                 },
             )
+            .when(matches!(self.source, DiffSource::Proposed { .. }), |el| {
+                el.child(
+                    text_button("diff-reject", if self.writing { "Stop" } else { "Reject" }, false, cx)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(DiffViewEvent::Proposal { accepted: false }))),
+                )
+                .when(!self.writing, |el| {
+                    el.child(
+                        text_button("diff-accept", "Accept", true, cx)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(DiffViewEvent::Proposal { accepted: true }))),
+                    )
+                })
+            })
             .when(!deleted, |el| {
                 let path = path.clone();
                 el.child(icon_button("diff-open", Icon::File, "Open File").on_click(cx.listener(move |_, _, _, cx| cx.emit(DiffViewEvent::OpenFile(path.clone())))))
@@ -774,6 +854,14 @@ impl Render for DiffView {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_next))
             .on_action(cx.listener(Self::on_previous))
+            .when(matches!(self.source, DiffSource::Proposed { .. }), |el| {
+                el.on_action(cx.listener(|this, _: &AcceptProposal, _, cx| {
+                    if !this.writing {
+                        cx.emit(DiffViewEvent::Proposal { accepted: true });
+                    }
+                }))
+                .on_action(cx.listener(|_, _: &RejectProposal, _, cx| cx.emit(DiffViewEvent::Proposal { accepted: false })))
+            })
             .size_full()
             .child(header)
             .child(body)

@@ -111,13 +111,23 @@ impl Workspace {
         crate::database::dialog::open(config, None, display, on_connect, cx);
     }
 
+    /// Shows `title` and the error if `task` fails (a keychain write, which
+    /// runs in the background).
+    fn toast_on_error(&mut self, task: Task<Result<(), String>>, title: &'static str, cx: &mut Context<Self>) {
+        cx.spawn(async move |ws, cx| {
+            if let Err(err) = task.await {
+                ws.update(cx, |ws, cx| ws.toast(ToastKind::Error, title, Some(err), cx)).ok();
+            }
+        })
+        .detach();
+    }
+
     /// The connection dialog's Connect: save it, then connect.
     fn connection_entered(&mut self, config: ConnectionConfig, password: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let model = self.db_model(cx);
         let id = config.id.clone();
-        if let Err(err) = model.update(cx, |m, cx| m.save(config, password.clone(), cx)) {
-            self.toast(ToastKind::Error, "Couldn't save the connection", Some(err), cx);
-        }
+        let saved = model.update(cx, |m, cx| m.save(config, password.clone(), cx));
+        self.toast_on_error(saved, "Couldn't save the connection", cx);
         self.show_database_view(window, cx);
         self.connect_database(id, password, None, window, cx);
     }
@@ -140,9 +150,7 @@ impl Workspace {
                 Ok(()) => {
                     if let (Some(save), Some(password)) = (asked, typed) {
                         let kept = ws.db_model(cx).update(cx, |m, cx| m.keep_password(&id, save.then_some(password.as_str()), cx));
-                        if let Err(err) = kept {
-                            ws.toast(ToastKind::Error, "Couldn't save the password", Some(err), cx);
-                        }
+                        ws.toast_on_error(kept, "Couldn't save the password", cx);
                     }
                     ws.database.update(cx, |v, cx| v.expand_connection(&id, cx));
                     if let Some((editor, scope)) = then.and_then(|w| Some((w.editor.upgrade()?, w.scope))) {
@@ -310,8 +318,7 @@ impl Workspace {
         if let Some(editor) = self.tab_for(&path, cx)
             && editor.read(cx).doc.read(cx).is_dirty()
         {
-            self.open_path(path, window, cx);
-            self.reveal_subprogram(&file_path_editor(self, &file, cx), at.as_deref(), window, cx);
+            self.open_path_then(path, window, cx, move |ws, editor, window, cx| ws.reveal_subprogram(&editor.cloned(), at.as_deref(), window, cx));
             return;
         }
         let (name, kind) = (object.name.clone(), object.kind);
@@ -336,9 +343,7 @@ impl Workspace {
                         let _ = e.revert(cx);
                     });
                 }
-                ws.open_path(path.clone(), window, cx);
-                let editor = ws.tab_for(&path, cx);
-                ws.reveal_subprogram(&editor, at.as_deref(), window, cx);
+                ws.open_path_then(path.clone(), window, cx, move |ws, editor, window, cx| ws.reveal_subprogram(&editor.cloned(), at.as_deref(), window, cx));
             })
             .ok();
         })
@@ -467,6 +472,46 @@ impl Workspace {
             return;
         }
         self.open_path(path, window, cx);
+    }
+
+    /// For Inline Assist in a SQL file: its connection's kind and the tables
+    /// and views the Database view has read (with their columns where read),
+    /// so a request in words becomes SQL for this database.
+    pub(super) fn sql_schema_context(&self, path: &Path, cx: &App) -> Option<String> {
+        if !database::is_sql_path(path) {
+            return None;
+        }
+        let id = self.sql_connection(Some(path), cx)?;
+        let model = self.db_model(cx);
+        let model = model.read(cx);
+        let config = model.config(&id)?;
+        let mut tables: Vec<String> = Vec::new();
+        let mut owners: Vec<&(String, String)> = model.objects.keys().filter(|(c, _)| *c == id).collect();
+        owners.sort();
+        for key in owners {
+            let Some(crate::database::model::Loaded::Ready(objects)) = model.objects.get(key) else { continue };
+            for object in objects.iter().filter(|o| matches!(o.kind, ObjectKind::Table | ObjectKind::View | ObjectKind::MaterializedView)) {
+                let name = if key.1.is_empty() { object.name.clone() } else { format!("{}.{}", key.1, object.name) };
+                let columns = match model.details.get(&(id.clone(), key.1.clone(), object.name.clone())) {
+                    Some(crate::database::model::Loaded::Ready(crate::database::model::Details::Columns(columns))) => {
+                        let list: Vec<String> = columns.iter().map(|c| format!("{} {}{}", c.name, c.data_type, if c.primary { " primary key" } else { "" })).collect();
+                        format!("({})", list.join(", "))
+                    }
+                    _ => String::new(),
+                };
+                tables.push(format!("{}{name}{columns}", if object.kind == ObjectKind::Table { "" } else { "view " }));
+            }
+        }
+        let mut listed = String::new();
+        for table in &tables {
+            if listed.len() + table.len() > 16_000 {
+                listed.push_str("…\n");
+                break;
+            }
+            listed.push_str(table);
+            listed.push('\n');
+        }
+        Some(format!("<database kind=\"{}\">\n{listed}</database>", config.kind.name()))
     }
 
     /// The connection a file's SQL runs on: an object's or a script's own,
@@ -703,9 +748,8 @@ impl Workspace {
         cx.spawn_in(window, async move |ws, cx| {
             if answer.await == Ok(0) {
                 ws.update(cx, |ws, cx| {
-                    if let Err(err) = ws.db_model(cx).update(cx, |m, cx| m.remove(&id, cx)) {
-                        ws.toast(ToastKind::Error, "Couldn't delete the connection", Some(err), cx);
-                    }
+                    let removed = ws.db_model(cx).update(cx, |m, cx| m.remove(&id, cx));
+                    ws.toast_on_error(removed, "Couldn't delete the connection", cx);
                 })
                 .ok();
             }
@@ -802,12 +846,6 @@ impl Workspace {
         actions.push(Some(MenuAction::Call(Rc::new(|ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| ws.open_connection_dialog(None, window, cx)))));
         self.show_context_menu(entries, actions, position, None, window, cx);
     }
-}
-
-/// The tab of an object's file, if open.
-fn file_path_editor(ws: &Workspace, file: &ObjectFile, cx: &App) -> Option<Entity<Editor>> {
-    let kind = ws.db_model(cx).read(cx).config(&file.connection)?.kind;
-    ws.tab_for(&database::object_path(file, kind)?, cx)
 }
 
 /// Whether ⌘↩ in this editor runs SQL.

@@ -96,6 +96,10 @@ impl Workspace {
         let Some(project) = self.folders.clone() else { return };
         let folders = project.folders().to_vec();
         self.tree.update(cx, |t, cx| t.update_roots(folders.clone(), cx));
+        // Sessions' folder pills offer the folders there are now.
+        for view in self.items(cx).into_iter().filter_map(|i| i.agent().cloned()) {
+            self.sync_agent_place(&view, cx);
+        }
         self.problems.update(cx, |p, cx| p.set_project(Some(project.clone()), cx));
         // Files: the removed folders' go, the added ones are scanned.
         self.files = self.files.keeping(&folders);
@@ -103,6 +107,8 @@ impl Workspace {
         self.refresh_file_index(cx);
         self.start_watching(cx);
         self.sync_repos(window, cx);
+        self.sync_agents(window, cx);
+        self.sync_agents_view(cx);
         // A server rooted in a folder that came or went starts again with its new root.
         self.lsp.update(cx, |s, cx| {
             s.set_folders(folders.clone());
@@ -110,9 +116,7 @@ impl Workspace {
                 s.restart_under(folder, cx);
             }
         });
-        for folder in added {
-            crate::project_settings::layers(folder);
-        }
+        // Reads the added folders' settings files in the background.
         self.check_config(cx);
         self.tests_files_changed(added.to_vec(), cx);
         self.todo_files_changed(added.iter().chain(removed).cloned(), cx);

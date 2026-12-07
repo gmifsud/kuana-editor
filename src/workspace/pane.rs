@@ -9,6 +9,7 @@
 //! that pane, not the other panes' strips and breadcrumbs.
 
 use super::*;
+use crate::git_panel::change_color;
 
 /// What a pane asks of the workspace.
 pub(super) enum PaneEvent {
@@ -31,6 +32,9 @@ pub(super) enum PaneEvent {
     OpenPaths(Vec<PathBuf>),
     /// A file from the tree was dropped on the pane.
     OpenPath(PathBuf),
+    /// Files or folders were dropped on the agent session the pane shows:
+    /// they go to its prompt.
+    AttachPaths(Vec<PathBuf>),
 }
 
 impl gpui::EventEmitter<PaneEvent> for Pane {}
@@ -84,6 +88,11 @@ pub(super) struct Pane {
     active: usize,
     /// Pinned tabs stay first and survive Close Others / Close All.
     pinned: HashSet<EntityId>,
+    /// The preview tab: a file a click in the tree opened, which the next
+    /// click replaces; its name is in italics. Kept (a tab like any other)
+    /// once its file is edited, it's pinned or double-clicked, or the file
+    /// is double-clicked in the tree.
+    preview: Option<EntityId>,
     /// What each tab shows, kept as its item changes: drawing the strip reads
     /// no item, so one changing out of sight (diagnostics arriving) redraws
     /// nothing unless its tab looks different.
@@ -98,6 +107,9 @@ pub(super) struct Pane {
     file_drop: bool,
     /// A tab is dragged over the pane's content, and where it would land.
     tab_drop: Option<DropZone>,
+    /// Git's changed and ignored paths, which color tab names as the tree does.
+    git: Arc<HashMap<PathBuf, git::Change>>,
+    git_ignored: Arc<HashSet<PathBuf>>,
 }
 
 impl Pane {
@@ -106,12 +118,15 @@ impl Pane {
             tabs: Vec::new(),
             active: 0,
             pinned: HashSet::new(),
+            preview: None,
             looks: HashMap::new(),
             observers: HashMap::new(),
             chrome: PaneChrome::default(),
             bounds: Default::default(),
             file_drop: false,
             tab_drop: None,
+            git: Arc::default(),
+            git_ignored: Arc::default(),
         }
     }
 
@@ -139,6 +154,33 @@ impl Pane {
 
     pub(super) fn is_pinned(&self, id: EntityId) -> bool {
         self.pinned.contains(&id)
+    }
+
+    /// The preview tab, if the pane has one.
+    pub(super) fn preview(&self) -> Option<&PaneItem> {
+        let id = self.preview?;
+        self.tabs.iter().find(|t| t.entity_id() == id)
+    }
+
+    pub(super) fn is_preview(&self, id: EntityId) -> bool {
+        self.preview == Some(id)
+    }
+
+    /// Makes a tab the pane's preview tab (a pinned one never is); the one
+    /// before, if any, becomes a tab like any other.
+    pub(super) fn set_preview(&mut self, id: EntityId, cx: &mut Context<Self>) {
+        if self.position(id).is_some() && !self.pinned.contains(&id) && self.preview != Some(id) {
+            self.preview = Some(id);
+            cx.notify();
+        }
+    }
+
+    /// The tab stays: if it was the preview tab, it's a tab like any other now.
+    pub(super) fn keep(&mut self, id: EntityId, cx: &mut Context<Self>) {
+        if self.preview == Some(id) {
+            self.preview = None;
+            cx.notify();
+        }
     }
 
     /// The pane's bounds in the last frame (empty before the first).
@@ -174,6 +216,7 @@ impl Pane {
             PaneItem::Preview(preview) => cx.observe(preview, |pane, preview, cx| pane.look_changed(&PaneItem::Preview(preview), cx)),
             PaneItem::Diff(diff) => cx.observe(diff, |pane, diff, cx| pane.look_changed(&PaneItem::Diff(diff), cx)),
             PaneItem::Excerpts(view) => cx.observe(view, |pane, view, cx| pane.look_changed(&PaneItem::Excerpts(view), cx)),
+            PaneItem::Agent(view) => cx.observe(view, |pane, view, cx| pane.look_changed(&PaneItem::Agent(view), cx)),
         };
         self.observers.insert(id, observer);
         let current = self.tabs.get(self.active).cloned();
@@ -201,6 +244,9 @@ impl Pane {
         }
         self.looks.remove(&id);
         self.observers.remove(&id);
+        if self.preview == Some(id) {
+            self.preview = None;
+        }
         cx.notify();
         Some(self.pinned.remove(&id))
     }
@@ -216,6 +262,8 @@ impl Pane {
     pub(super) fn toggle_pin(&mut self, id: EntityId, cx: &mut Context<Self>) {
         if !self.pinned.remove(&id) {
             self.pinned.insert(id);
+            // A pinned tab is meant to stay.
+            self.keep(id, cx);
         }
         self.keep_pinned_first();
         cx.notify();
@@ -227,6 +275,23 @@ impl Pane {
             self.chrome = chrome;
             cx.notify();
         }
+    }
+
+    /// Git's paths for the tab names' colors; redrawn only for new ones.
+    pub(super) fn set_git(&mut self, git: Arc<HashMap<PathBuf, git::Change>>, ignored: Arc<HashSet<PathBuf>>, cx: &mut Context<Self>) {
+        if !Arc::ptr_eq(&self.git, &git) || !Arc::ptr_eq(&self.git_ignored, &ignored) {
+            (self.git, self.git_ignored) = (git, ignored);
+            cx.notify();
+        }
+    }
+
+    /// The Git change of a tab's file, or whether Git ignores it (a folder
+    /// it's in, too).
+    fn git_look(&self, path: Option<&Path>) -> (Option<git::Change>, bool) {
+        let Some(path) = path else { return (None, false) };
+        let change = self.git.get(path).copied();
+        let ignored = change.is_none() && !self.git_ignored.is_empty() && path.ancestors().any(|p| self.git_ignored.contains(p));
+        (change, ignored)
     }
 
     pub(super) fn set_file_drop(&mut self, over: bool, cx: &mut Context<Self>) {
@@ -270,6 +335,10 @@ impl Pane {
     /// A tab's item changed: the pane redraws only if its tab looks different.
     fn look_changed(&mut self, item: &PaneItem, cx: &mut Context<Self>) {
         let look = item.look(cx);
+        // An edit keeps a preview tab: the next click in the tree won't take it away.
+        if look.dirty {
+            self.keep(item.entity_id(), cx);
+        }
         if self.looks.get(&item.entity_id()) != Some(&look) {
             self.looks.insert(item.entity_id(), look);
             cx.notify();
@@ -290,10 +359,11 @@ impl Pane {
             self.tabs.iter().map(|t| self.looks.get(&t.entity_id()).cloned().unwrap_or_else(|| t.look(cx))).collect();
         let names: Vec<String> = looks.iter().map(|l| l.title.clone()).collect();
         let name_widths = measure_tab_names(&names, window, &theme);
-        let naturals: Vec<f32> = looks
+        let naturals: Vec<f32> = self
+            .tabs
             .iter()
             .zip(&name_widths)
-            .map(|(look, (w, _))| (TAB_CHROME + w + if look.errors { TAB_ERROR_DOT } else { 0. }).ceil())
+            .map(|(tab, (w, _))| (TAB_CHROME + w + if self.pinned.contains(&tab.entity_id()) { TAB_PIN } else { 0. }).ceil())
             .collect();
         // The strip's ends: clear of an island's corners, and of the title
         // bar's lead and trail when they sit over it.
@@ -359,8 +429,8 @@ impl Pane {
                 let separator = !active && next.is_some_and(|n| n != self.active);
                 let after_active = pos > 0 && visible[pos - 1] == self.active;
                 let icon_only = matches!(slot, TabSlot::Icon(_));
-                let compact = matches!(slot, TabSlot::Compact(_));
                 let pinned = self.pinned.contains(&item.entity_id());
+                let preview = self.preview == Some(item.entity_id());
                 let (dirty, errors) = (look.dirty, look.errors);
                 let icon = match &look.icon {
                     TabIcon::File(path) => file_icon(path, px(15.), &theme).into_any_element(),
@@ -368,10 +438,19 @@ impl Pane {
                 };
                 let name = names[ix].clone();
                 let shown_name = tab_label(&name, slot, naturals[ix], name_widths[ix]);
-                let name_color: Hsla = if active && focused { theme.text.into() } else { theme.text_muted.into() };
+                // Colored by Git as in the tree; otherwise the current tab of the
+                // focused pane stands out.
+                let (change, ignored) = self.git_look(look.path.as_deref());
+                let git_color: Option<Hsla> = match change {
+                    Some(change) => Some(change_color(&theme, change)),
+                    None => ignored.then(|| theme.text_dim.into()),
+                };
+                let name_color: Hsla =
+                    git_color.unwrap_or_else(|| if active && focused { theme.text.into() } else { theme.text_muted.into() });
                 // Group names are looked up window-wide: the pane's id keeps them apart.
                 let group = SharedString::from(format!("tab-{id}-{ix}"));
-                let (for_close, for_menu, for_drag, for_unpin) = (item.clone(), item.clone(), item.clone(), item.clone());
+                let (for_close, for_menu, for_drag, for_unpin, for_close_button, for_keep) =
+                    (item.clone(), item.clone(), item.clone(), item.clone(), item.clone(), item.clone());
                 div()
                     .id(SharedString::from(format!("tab-{ix}")))
                     .group(group.clone())
@@ -387,10 +466,25 @@ impl Pane {
                     // The full path, as Zed shows it; an untitled tab's name
                     // only when the tab doesn't show it whole.
                     .when_some(
-                        look.path.as_deref().map(crate::clone_dialog::display_path).or_else(|| (icon_only || compact).then(|| name.clone())),
+                        look.path
+                            .as_deref()
+                            .map(|path| {
+                                let path = crate::clone_dialog::display_path(path);
+                                match change {
+                                    Some(change) => format!("{path} · {}", change.label()),
+                                    None => path,
+                                }
+                            })
+                            .or_else(|| (icon_only || shown_name != name).then(|| name.clone())),
                         |el, tip| el.when(!self.chrome.menu_open, |el| el.tooltip(move |_, cx| tooltip_view(tip.clone(), cx))),
                     )
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(PaneEvent::Activate(ix))))
+                    .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+                        cx.emit(PaneEvent::Activate(ix));
+                        // A double click keeps a preview tab.
+                        if preview && event.click_count() > 1 {
+                            cx.emit(PaneEvent::Tab(TabAction::KeepOpen, for_keep.clone()));
+                        }
+                    }))
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |_, _, _, cx| cx.emit(PaneEvent::Tab(TabAction::Close, for_close.clone()))),
@@ -411,7 +505,7 @@ impl Pane {
                         cx.stop_propagation();
                         cx.emit(PaneEvent::Drop { item: dragged.item.clone(), before: Some(ix) });
                     }))
-                    .child(icon)
+                    .child(tab_icon(icon, dirty, active, group.clone(), &theme))
                     .when(!icon_only, |el| {
                         el.child(
                             div()
@@ -421,55 +515,45 @@ impl Pane {
                                 .whitespace_nowrap()
                                 .text_color(name_color)
                                 .when(active, |el| el.font_weight(FontWeight::MEDIUM))
-                                .when(!active, |el| el.group_hover(group.clone(), |s| s.text_color(theme.text)))
+                                .when(preview, |el| el.italic())
+                                .when(!active && git_color.is_none(), |el| el.group_hover(group.clone(), |s| s.text_color(theme.text)))
+                                // Errors underline the name, as JetBrains does,
+                                // whatever color Git gives it.
+                                .when(errors, |el| el.text_decoration_1().text_decoration_wavy().text_decoration_color(theme.error))
                                 .child(shown_name),
                         )
                     })
-                    // Files with errors get a small dot rather than a recolored name.
-                    .when(errors && !icon_only && !compact, |el| {
-                        el.child(div().flex_shrink_0().size(px(6.)).rounded_full().bg(theme.error))
-                    })
-                    .when(!icon_only && !compact, |el| {
+                    // A pinned tab's pin, which unpins it, keeps its room.
+                    .when(pinned && !icon_only, |el| {
                         el.child(
                             div()
-                                .id(SharedString::from(format!("close-{ix}")))
+                                .id(SharedString::from(format!("unpin-{ix}")))
                                 .flex_shrink_0()
+                                // Its icon as far from the edge as the tab's icon is.
+                                .mr(px(-3.))
                                 .size(px(18.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .rounded(px(5.))
                                 .hover_bg(theme.active)
-                                .on_click(cx.listener(move |pane, _, _, cx| {
+                                .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.stop_propagation();
-                                    // A pinned tab's pin unpins it; otherwise this closes.
-                                    let action =
-                                        if pane.pinned.contains(&for_unpin.entity_id()) { TabAction::TogglePin } else { TabAction::Close };
-                                    cx.emit(PaneEvent::Tab(action, for_unpin.clone()));
+                                    cx.emit(PaneEvent::Tab(TabAction::TogglePin, for_unpin.clone()));
                                 }))
-                                .map(|el| {
-                                    if pinned {
-                                        el.child(icon_el(Icon::Pin, px(12.), theme.text_muted.into()))
-                                    } else if dirty {
-                                        // A dot that turns into a close button on hover.
-                                        el.child(div().size(px(7.)).rounded_full().bg(theme.accent).group_hover(group.clone(), |s| s.invisible()))
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .invisible()
-                                                    .group_hover(group.clone(), |s| s.visible())
-                                                    .child(icon_el(Icon::X, px(13.), theme.text_muted.into())),
-                                            )
-                                    } else {
-                                        el.child(
-                                            div()
-                                                .when(!active, |d| d.invisible())
-                                                .group_hover(group.clone(), |s| s.visible())
-                                                .child(icon_el(Icon::X, px(13.), theme.text_muted.into())),
-                                        )
-                                    }
-                                }),
+                                .child(icon_el(Icon::Pin, px(12.), theme.text_muted.into())),
                         )
+                    })
+                    .when(!pinned && !icon_only, |el| {
+                        el.child(tab_close(
+                            group.clone(),
+                            active,
+                            &theme,
+                            div().id(SharedString::from(format!("close-{ix}"))).on_click(cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.emit(PaneEvent::Tab(TabAction::Close, for_close_button.clone()));
+                            })),
+                        ))
                     })
             }))
             // The tabs that don't fit, in a menu.
@@ -649,6 +733,8 @@ impl Render for Pane {
             );
         let bounds = self.bounds.clone();
         let drop_group = SharedString::from(format!("pane-drop-{}", cx.entity_id()));
+        // Over an agent session, files (and folders) dropped go to its prompt.
+        let attach = item.as_ref().is_some_and(|item| item.agent().is_some());
         div()
             .relative()
             .flex()
@@ -669,26 +755,28 @@ impl Render for Pane {
             // After the island, so the current tab paints over its top border.
             .when(!self.tabs.is_empty() && !self.chrome.hide_tabs, |el| el.child(self.render_strip(edge, window, cx)))
             // Finder files, and files dragged from the file tree, dropped anywhere
-            // over the pane (tabs included) open in it.
+            // over the pane (tabs included) open in it, or go to the prompt of
+            // the agent session it shows.
             .group(drop_group.clone())
             .on_drag_move(cx.listener(|pane, ev: &gpui::DragMoveEvent<gpui::ExternalPaths>, _, cx| {
                 pane.set_file_drop(ev.bounds.contains(&ev.event.position), cx)
             }))
-            .on_drag_move(cx.listener(|pane, ev: &gpui::DragMoveEvent<crate::project_tree::DraggedEntry>, _, cx| {
-                let over = ev.bounds.contains(&ev.event.position) && !ev.drag(cx).path.is_dir_on_host();
+            .on_drag_move(cx.listener(move |pane, ev: &gpui::DragMoveEvent<crate::project_tree::DraggedEntry>, _, cx| {
+                let over = ev.bounds.contains(&ev.event.position) && (attach || !ev.drag(cx).path.is_dir_on_host());
                 pane.set_file_drop(over, cx)
             }))
             .child(
-                file_drop_overlay(drop_group, &theme)
-                    .on_drop(cx.listener(|pane, paths: &gpui::ExternalPaths, _, cx| {
+                file_drop_overlay(drop_group, &theme, attach)
+                    .on_drop(cx.listener(move |pane, paths: &gpui::ExternalPaths, _, cx| {
                         cx.stop_propagation();
                         pane.set_file_drop(false, cx);
-                        cx.emit(PaneEvent::OpenPaths(paths.paths().to_vec()));
+                        let paths = paths.paths().to_vec();
+                        cx.emit(if attach { PaneEvent::AttachPaths(paths) } else { PaneEvent::OpenPaths(paths) });
                     }))
-                    .on_drop(cx.listener(|pane, entry: &crate::project_tree::DraggedEntry, _, cx| {
+                    .on_drop(cx.listener(move |pane, entry: &crate::project_tree::DraggedEntry, _, cx| {
                         cx.stop_propagation();
                         pane.set_file_drop(false, cx);
-                        cx.emit(PaneEvent::OpenPath(entry.path.clone()));
+                        cx.emit(if attach { PaneEvent::AttachPaths(vec![entry.path.clone()]) } else { PaneEvent::OpenPath(entry.path.clone()) });
                     })),
             )
     }
@@ -709,17 +797,20 @@ fn drop_zone_overlay(zone: DropZone, theme: &Theme) -> Div {
 }
 
 /// "Drop to open" over a pane while files from Finder or the tree are dragged
-/// over it (the `group` the pane's root names). GPUI shows it by its drag-over
-/// styles, so there's no state to go stale; being a drop target gives it the
-/// hitbox GPUI needs to apply them, and hidden it takes no events. Callers add
-/// the drop listeners.
-pub(super) fn file_drop_overlay(group: SharedString, theme: &Theme) -> Div {
+/// over it (the `group` the pane's root names), or "Drop to attach" over an
+/// agent session (`attach`). GPUI shows it by its drag-over styles, so
+/// there's no state to go stale; being a drop target gives it the hitbox GPUI
+/// needs to apply them, and hidden it takes no events. Callers add the drop
+/// listeners.
+pub(super) fn file_drop_overlay(group: SharedString, theme: &Theme, attach: bool) -> Div {
+    let (icon, label) = if attach { (Icon::Plus, "Drop to attach to the prompt") } else { (Icon::FileCode, "Drop to open") };
     div()
         .invisible()
         .group_drag_over::<gpui::ExternalPaths>(group.clone(), |s| s.visible())
         .group_drag_over::<crate::project_tree::DraggedEntry>(group, |s| s.visible())
-        // A tree folder isn't opened by dropping it here.
-        .can_drop(|dragged, _, _| dragged.downcast_ref::<crate::project_tree::DraggedEntry>().is_none_or(|entry| !entry.path.is_dir_on_host()))
+        // A tree folder isn't opened by dropping it here (an agent's prompt
+        // takes one: it's named there).
+        .can_drop(move |dragged, _, _| attach || dragged.downcast_ref::<crate::project_tree::DraggedEntry>().is_none_or(|entry| !entry.path.is_dir_on_host()))
         .absolute()
         .inset_0()
         .child(
@@ -749,8 +840,8 @@ pub(super) fn file_drop_overlay(group: SharedString, theme: &Theme) -> Div {
                         .border_color(theme.border)
                         .shadow(soft_shadow(theme, 2))
                         .text_color(theme.text)
-                        .child(icon_el(Icon::FileCode, px(15.), theme.accent.into()))
-                        .child("Drop to open"),
+                        .child(icon_el(icon, px(15.), theme.accent.into()))
+                        .child(label),
                 ),
         )
 }

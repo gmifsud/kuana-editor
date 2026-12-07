@@ -28,6 +28,7 @@ impl Workspace {
                 let Some((mut session, text)) = item.read(cx).session(cx) else { continue };
                 session.pane = pane_ix;
                 session.pinned = pane.is_pinned(item.entity_id());
+                session.preview = pane.is_preview(item.entity_id());
                 if ix == pane.active_ix() {
                     active_in_pane = count;
                     if *entity == self.active_pane {
@@ -136,6 +137,7 @@ impl Workspace {
                 TabKind::Editor if tab.path.as_deref().is_some_and(crate::preview::is_image) => self.restore_image(tab, cx),
                 TabKind::Editor => self.restore_editor(tab, &mut restored, cx),
                 TabKind::MarkdownPreview => None,
+                TabKind::AgentSession => self.restore_agent_session(tab, cx),
             });
         }
         // Previews once their documents are there (a preview may be in a pane
@@ -169,13 +171,13 @@ impl Workspace {
             }
         };
         let focused = items.get(session.active).cloned().flatten();
-        let mut by_pane: Vec<Vec<(Option<PaneItem>, bool)>> = vec![Vec::new(); node.pane_count()];
+        let mut by_pane: Vec<Vec<(Option<PaneItem>, bool, bool)>> = vec![Vec::new(); node.pane_count()];
         for ((tab, item), pane) in session.tabs.into_iter().zip(items).zip(pane_of) {
             if let Some(path) = tab.path.filter(|_| item.is_some() && tab.kind != TabKind::MarkdownPreview) {
                 self.recent.retain(|p| p != &path);
                 self.recent.insert(0, path);
             }
-            by_pane[pane].push((item, tab.pinned));
+            by_pane[pane].push((item, tab.pinned, tab.preview));
         }
         self.recent.truncate(50);
         // Panes whose tabs didn't come back (their files are gone) are left
@@ -183,7 +185,7 @@ impl Workspace {
         let before = self.center.panes();
         let tree = PaneTree::restore(&node, &mut |number, active| {
             let tabs = std::mem::take(&mut by_pane[number]);
-            if tabs.iter().all(|(item, _)| item.is_none()) {
+            if tabs.iter().all(|(item, ..)| item.is_none()) {
                 return None;
             }
             let pane = self.new_pane(window, cx);
@@ -191,13 +193,19 @@ impl Workspace {
             // The current tab, counted among the saved ones; else the closest
             // one before it that came back.
             let mut current = None;
-            for (ix, (item, pinned)) in tabs.into_iter().enumerate() {
+            for (ix, (item, pinned, preview)) in tabs.into_iter().enumerate() {
                 let Some(item) = item else { continue };
                 if ix <= active || current.is_none() {
                     current = Some(item.entity_id());
                 }
+                let id = item.entity_id();
                 let at = self.insert_tab(item, pinned, window, cx);
-                pane.update(cx, |p, cx| p.set_active(at, cx));
+                pane.update(cx, |p, cx| {
+                    p.set_active(at, cx);
+                    if preview {
+                        p.set_preview(id, cx);
+                    }
+                });
             }
             pane.update(cx, |p, cx| {
                 if let Some(ix) = current.and_then(|id| p.position(id)) {
@@ -408,15 +416,57 @@ pub fn update_recent_projects(f: impl FnOnce(&mut Vec<PathBuf>), cx: &mut App) -
     let mut projects = before.clone();
     f(&mut projects);
     projects.truncate(MAX_RECENT_PROJECTS);
-    // What the user removed from the jump list goes from here too.
-    let removed = crate::cli::show_recent_projects(&projects, cx);
-    projects.retain(|p| !removed.contains(p));
     if projects != before {
         let list = projects.clone();
         SessionState::change_soon("recent_projects", 0, move |state| state.recent_projects = list.clone());
         crate::state::write_soon(cx).detach();
     }
+    show_recent_projects_soon(projects.clone(), cx);
     projects
+}
+
+/// Lists the recent projects that exist in the Dock menu / jump list. Which
+/// exist is checked in the background: a folder on a network drive that's
+/// gone can take long to answer. What the user removed from the jump list
+/// goes from Kuana's list too.
+fn show_recent_projects_soon(projects: Vec<PathBuf>, cx: &mut App) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // The newest call's list wins, whichever check ends first.
+    static LATEST: AtomicUsize = AtomicUsize::new(0);
+    let this = LATEST.fetch_add(1, Ordering::Relaxed) + 1;
+    let existing = cx.background_executor().spawn(async move { projects.into_iter().filter(|p| p.is_dir()).collect::<Vec<_>>() });
+    cx.spawn(async move |cx| {
+        let existing = existing.await;
+        if LATEST.load(Ordering::Relaxed) != this {
+            return;
+        }
+        cx.update(|cx| {
+            let removed = crate::cli::show_recent_projects(&existing, cx);
+            if removed.is_empty() {
+                return;
+            }
+            // The whole list again, under the same key: a change waiting
+            // under it (the list `update_recent_projects` just set) would
+            // otherwise be replaced by a removal alone. `load` has it applied.
+            let mut list = SessionState::load().recent_projects;
+            list.retain(|p| !removed.contains(p));
+            let set = list.clone();
+            SessionState::change_soon("recent_projects", 0, move |state| state.recent_projects = set.clone());
+            crate::state::write_soon(cx).detach();
+            for handle in cx.windows() {
+                if let Some(workspace) = handle.downcast::<Workspace>() {
+                    workspace
+                        .update(cx, |ws, _, cx| {
+                            ws.recent_projects = list.clone();
+                            cx.notify();
+                        })
+                        .ok();
+                }
+            }
+        })
+        .ok();
+    })
+    .detach();
 }
 
 

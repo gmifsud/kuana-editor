@@ -315,6 +315,7 @@ impl Render for Workspace {
         self.load_shown_tabs(cx);
         self.make_shown_extension_views(window, cx);
         self.note_extension_editor(cx);
+        self.note_agent_editor(cx);
         self.update_window_title(window, cx);
         // A drag that ended without a drop (Escape, left the window) leaves no highlight.
         if !cx.has_active_drag() && self.tree.read(cx).has_drop_target() {
@@ -365,6 +366,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_tools_in_title_bar))
             .on_action(cx.listener(Self::toggle_compact_activity_bar))
             .on_action(cx.listener(Self::toggle_zen_mode))
+            .on_action(cx.listener(Self::add_to_claude_context))
             .on_action(cx.listener(Self::import_settings))
             .on_action(cx.listener(Self::toggle_problems))
             .on_action(cx.listener(Self::toggle_results))
@@ -417,6 +419,13 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::show_commit))
             .on_action(cx.listener(Self::toggle_commit))
             .on_action(cx.listener(Self::toggle_database))
+            .on_action(cx.listener(Self::toggle_agents))
+            .on_action(cx.listener(Self::new_agent_session))
+            .on_action(cx.listener(Self::ask_agent))
+            .on_action(cx.listener(Self::fix_with_agent))
+            .on_action(cx.listener(Self::explain_with_agent))
+            .on_action(cx.listener(Self::inline_assist))
+            .on_action(cx.listener(Self::write_commit_message))
             .on_action(cx.listener(Self::new_database_connection))
             .on_action(cx.listener(Self::toggle_database_results))
             .on_action(cx.listener(Self::run_sql_statement))

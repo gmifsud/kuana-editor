@@ -275,9 +275,13 @@ impl Workspace {
     }
 
     pub(super) fn restart_to_update(&mut self, cx: &mut Context<Self>) {
-        if let Err(err) = updater::restart(cx) {
-            self.toast(ToastKind::Error, "Couldn't install the update", Some(err), cx);
-        }
+        let installing = updater::restart(cx);
+        cx.spawn(async move |ws, cx| {
+            if let Err(err) = installing.await {
+                ws.update(cx, |ws, cx| ws.toast(ToastKind::Error, "Couldn't install the update", Some(err), cx)).ok();
+            }
+        })
+        .detach();
     }
 
     /// Saves what it can before the window closes, the app quits or the
@@ -418,7 +422,7 @@ impl Workspace {
                             Some(Err(err)) => Err(err),
                             None => Ok(()),
                         },
-                        PaneItem::Preview(_) | PaneItem::Diff(_) | PaneItem::Excerpts(_) => Ok(()),
+                        PaneItem::Preview(_) | PaneItem::Diff(_) | PaneItem::Excerpts(_) | PaneItem::Agent(_) => Ok(()),
                     };
                     if let Err(err) = result {
                         let _ = window.prompt(PromptLevel::Critical, "Couldn't save file", Some(&err.to_string()), &["OK"], cx);
@@ -447,6 +451,7 @@ impl Workspace {
             PaneItem::Image(_) | PaneItem::Preview(_) => self.remove_item(item, window, cx),
             PaneItem::Diff(diff) => self.close_diff(diff, window, cx),
             PaneItem::Excerpts(view) => self.close_multibuffer(view, window, cx),
+            PaneItem::Agent(view) => self.close_agent_tab(view, window, cx),
         }
     }
 
@@ -554,6 +559,8 @@ impl Workspace {
         let id = item.entity_id();
         let Some((pane, _)) = self.locate(id, cx) else { return };
         self.tab_subscriptions.remove(&id);
+        self.when_loaded.remove(&id);
+        self.agent_tab_removed(id);
         let was_active_pane = pane == self.active_pane;
         pane.update(cx, |p, cx| p.remove(id, cx));
         if pane.read(cx).is_empty() {

@@ -156,6 +156,9 @@ pub struct SessionState {
     /// Local projects whose dev container was offered (once each).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devcontainer_offered: Vec<PathBuf>,
+    /// The agent a session was last started with: New Agent Session's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_agent: Option<String>,
     /// Welcome Setup was finished (Get Started or Escape). Only finishing it
     /// sets this; the older `onboarded` key was also set by guessing from
     /// existing files, so installs that never saw the setup missed it.
@@ -524,12 +527,18 @@ pub struct TabSession {
     pub pane: usize,
     #[serde(skip_serializing_if = "is_false")]
     pub pinned: bool,
+    /// The pane's preview tab (see `preview_tabs`).
+    #[serde(skip_serializing_if = "is_false")]
+    pub preview: bool,
     /// Folded regions as (header row, last hidden row).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub folds: Vec<[usize; 2]>,
     /// A file's encoding when it isn't UTF-8 (a chosen one isn't guessed again).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encoding: Option<String>,
+    /// The agent session an `AgentSession` tab shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session: Option<String>,
 }
 
 /// The kinds of pane items a session brings back (see `pane_item`).
@@ -541,6 +550,8 @@ pub enum TabKind {
     Image,
     /// The Markdown preview of the file at `path`, which a text tab has open.
     MarkdownPreview,
+    /// An agent session, by `agent_session` (`agents::history`).
+    AgentSession,
 }
 
 impl TabKind {
@@ -650,8 +661,8 @@ mod tests {
             root: "/work/kuana".into(),
             folders: vec!["/work/site".into()],
             tabs: vec![
-                TabSession { kind: TabKind::Editor, path: Some("/work/kuana/a.rs".into()), cursor: 12, top_line: Some(40), unsaved: None, pane: 0, pinned: true, folds: vec![[3, 9]], encoding: Some("windows-1254".into()) },
-                TabSession { kind: TabKind::Editor, path: None, cursor: 0, top_line: None, unsaved: Some("draft".into()), pane: 1, pinned: false, folds: Vec::new(), encoding: None },
+                TabSession { kind: TabKind::Editor, path: Some("/work/kuana/a.rs".into()), cursor: 12, top_line: Some(40), unsaved: None, pane: 0, pinned: true, preview: false, folds: vec![[3, 9]], encoding: Some("windows-1254".into()), agent_session: None },
+                TabSession { kind: TabKind::Editor, path: None, cursor: 0, top_line: None, unsaved: Some("draft".into()), pane: 1, pinned: false, preview: true, folds: Vec::new(), encoding: None, agent_session: None },
                 TabSession { kind: TabKind::MarkdownPreview, path: Some("/work/kuana/README.md".into()), pane: 1, ..TabSession::default() },
                 TabSession { kind: TabKind::Image, path: Some("/work/kuana/logo.png".into()), pane: 3, ..TabSession::default() },
             ],

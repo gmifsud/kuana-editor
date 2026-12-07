@@ -1,8 +1,8 @@
 [workspace]
-members = ["crates/kuana-core", "crates/kuana-server"]
+members = ["crates/kuana-core", "crates/kuana-os", "crates/kuana-server"]
 # `cargo build` / `test` / `run`: the app and the library it uses. The remote
 # server builds with `-p kuana-server` (or `--workspace`).
-default-members = [".", "crates/kuana-core"]
+default-members = [".", "crates/kuana-core", "crates/kuana-os"]
 
 [workspace.package]
 edition = "2024"
@@ -10,7 +10,7 @@ license = "MIT OR Apache-2.0"
 
 [package]
 name = "kuana"
-version = "0.3.2"
+version = "0.4.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -25,11 +25,12 @@ resources = ["assets/fonts/OFL.txt", "assets/fonts/JetBrainsMono-OFL.txt"]
 
 [package.metadata.bundle.osx]
 # Lets Finder offer Kuana in Open With for folders and files (Alternate: never the default app).
-info_plist_exts = ["assets/macos/document-types.plist"]
+info_plist_exts = ["assets/macos/document-types.plist", "assets/macos/privacy.plist"]
 
 [dependencies]
 # The GPUI-free part shared with the remote server (`crates/kuana-core`).
 kuana-core = { path = "crates/kuana-core" }
+kuana-os = { path = "crates/kuana-os" }
 alacritty_terminal = { version = "0.26.0", default-features = false }
 # alacritty_terminal's own, for wrapping its pty (`terminal::run_log::Teed`).
 polling = "3.11"
@@ -105,6 +106,17 @@ unicode-normalization = "0.1.25"
 # depends on it).
 unicode-width = "0.2.2"
 url = "2.5.8"
+# A remote project's `file://` URLs from Claude Code, read the same on every system
+# (`claude_ide::path_of`; url already depends on it).
+percent-encoding = "2.3.2"
+# Claude Code's `/ide` connection (`claude_ide.rs`): a WebSocket server on plain threads.
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+# Model providers' HTTP APIs (`src/ai/`): blocking, on threads of their own, streamed line by
+# line; the system's certificates, so a company's TLS proxy works.
+ureq = { version = "3.5", default-features = false, features = ["rustls", "gzip", "platform-verifier"] }
+# Agent Client Protocol message types (`src/acp/`), the protocol agents like Claude, Codex and
+# Gemini CLI speak over stdio.
+agent-client-protocol-schema = { version = "1.7", default-features = false }
 # Zed extensions' own code (`extension.wasm`, a WebAssembly component) for their
 # language servers: the wasmtime tree-sitter already brings, with components and WASI,
 # compiling on several threads (with the rayon Kuana already has).
@@ -125,7 +137,11 @@ libc = "0.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSDocumentController", "NSImage", "NSResponder"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSData", "NSDictionary", "NSError", "NSFileManager", "NSObject", "NSString", "NSURL"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSData", "NSDictionary", "NSError", "NSFileManager", "NSObject", "NSString", "NSURL", "NSUserDefaults", "NSValue"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# The window's HWND, whose taskbar button flashes for an agent session's news.
+raw-window-handle = "0.6"
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 winresource = "0.1"
